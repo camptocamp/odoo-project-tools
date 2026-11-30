@@ -1162,6 +1162,46 @@ def test_add_pending_pull_request_patch_without_title_no_comment():
     assert repo.abs_merges_path.read_text() == expected
 
 
+@pytest.mark.usefixtures("project")
+@pytest.mark.project_setup(proj_tmpl_ver=1)
+@pytest.mark.parametrize(
+    ("patch", "expected_merges", "expected_patches"),
+    [
+        (
+            None,
+            ["odoo 14.0"],
+            [
+                "curl -sSL https://github.com/odoo/odoo/pull/150000.patch"
+                " | git am -3 --keep-non-patch --exclude '*requirements.txt'"
+            ],
+        ),
+        (False, ["odoo 14.0", "odoo refs/pull/150000/head"], []),
+    ],
+)
+def test_add_pending_odoo_pull_request_defaults_to_patch(
+    patch, expected_merges, expected_patches
+):
+    """An odoo/odoo pull request is applied as a patch unless told otherwise."""
+    repo = Repo("odoo", path_check=False)
+    with mock.patch("odoo_tools.utils.ui.ask_confirmation", return_value=True):
+        repo.generate_pending_merges_file_template("odoo")
+    with responses.RequestsMock() as rsps:
+        rsps.add(
+            responses.GET,
+            "https://api.github.com/repos/odoo/odoo/pulls/150000",
+            json={"base": {"ref": "14.0"}},
+            status=200,
+        )
+        pm_utils.add_pending(
+            "https://github.com/odoo/odoo/pull/150000",
+            patch=patch,
+            aggregate=False,
+        )
+    conf = repo.merges_config()
+    assert list(conf["merges"]) == expected_merges
+    assert list(conf.get("shell_command_after") or []) == expected_patches
+
+
 def test_cli_add_multiple_urls(project):
     """`otools-pending add` accepts several URLs at once, writing every entry to
     its merges file. URLs for the same submodule land in the same file."""
