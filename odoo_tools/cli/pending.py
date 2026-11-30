@@ -346,12 +346,12 @@ def aggregate(repo_paths, target_branch=None, push=None, jobs=DEFAULT_MAX_WORKER
     default=True,
 )
 @click.option(
-    "--patch",
+    "--patch/--no-patch",
     "patch",
     help="Add a patch to the pending merge file instead of a PR. "
-    "Very handy to avoid conflicts or to prevent additional commits to be added to the repo.",
-    is_flag=True,
-    default=False,
+    "Very handy to avoid conflicts or to prevent additional commits to be added to the repo. "
+    "Defaults to --patch for odoo/odoo pull requests and --no-patch for the others.",
+    default=None,
 )
 @click.option(
     "--push/--no-push",
@@ -364,7 +364,7 @@ def aggregate(repo_paths, target_branch=None, push=None, jobs=DEFAULT_MAX_WORKER
 def add_pending(
     entity_urls,
     aggregate=True,
-    patch=False,
+    patch=None,
     push=True,
     jobs=DEFAULT_MAX_WORKERS,
 ):

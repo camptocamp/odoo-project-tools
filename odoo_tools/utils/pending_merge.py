@@ -323,6 +323,15 @@ class Repo:
         config["merges"][0] = f"{upstream} {hashes[self.name.lower()]}"
         self.update_merges_config(config)
 
+    def _default_add_pull_request_as_patch(self):
+        """Whether pull requests on this repository are applied as patches by default.
+
+        An odoo/odoo pull request is usually a small fix on a branch that is
+        not based on the pinned Odoo commit: merging that branch would bring in
+        unrelated history and conflicts, applying its commits does not.
+        """
+        return self.path == self.odoo_src_rel_path
+
     def add_pending_pull_request(self, upstream, pull_id, patch=False):
         """Add a pending pull request"""
         # TODO: proj_tmpl_ver=2 is deprecated
@@ -691,7 +700,7 @@ class Repo:
             self.push_to_remote(target_branch=target_branch)
 
 
-def add_pending(entity_url, aggregate=True, patch=False, push=True):
+def add_pending(entity_url, aggregate=True, patch=None, push=True):
     """Add a pending merge using the given entity url.
 
     Adds the pending merge in the appropriate aggregation file (under pending-merges.d),
@@ -699,6 +708,9 @@ def add_pending(entity_url, aggregate=True, patch=False, push=True):
 
     :param entity_url: url of a pull request (e.g. https://github.com/<user>/<repo>/pull/<pr-index>)
     :param aggregate: if True, run git aggregate after editing the file
+    :param patch: apply a pull request as a patch instead of merging its branch.
+        When None, odoo/odoo pull requests are applied as patches, all others
+        are merged.
     """
     # pattern, given an https://github.com/<user>/<repo>/pull/<pr-index>
     # # PR headline
@@ -720,7 +732,10 @@ def add_pending(entity_url, aggregate=True, patch=False, push=True):
 
     if entity_type == "pull":
         # A ``.patch`` URL implies --patch
-        patch = patch or parts["is_patch"]
+        if parts["is_patch"]:
+            patch = True
+        elif patch is None:
+            patch = repo._default_add_pull_request_as_patch()
         repo.add_pending_pull_request(upstream, entity_id, patch=patch)
     elif entity_type in ("commit", "tree"):
         repo.add_pending_commit(upstream, entity_id)

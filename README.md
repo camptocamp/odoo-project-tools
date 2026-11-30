@@ -82,7 +82,8 @@ Commands:
     - `aggregate`: Perform a git aggregation on a specified repository and push
       the result to a remote branch if desired.
     - `add`: Add a pending merge using a given entity URL. Optionally, run git
-      aggregation or add a patch to the pending merge.
+      aggregation or add a patch to the pending merge. Pull requests on
+      odoo/odoo are added as patches unless `--no-patch` is given.
     - `remove`: Remove a pending merge using a given entity URL. Optionally, run
       git aggregation after removal.
 
