@@ -88,6 +88,23 @@ def remote_repo_exists(url: str) -> bool:
     return True
 
 
+def get_remote_branch_head(url: str, branch: str) -> str | None:
+    """Return the commit ``branch`` points to on the repository at ``url``.
+
+    Asks the remote directly rather than fetching from it: no local clone is
+    needed, and the answer is a single line.
+
+    :return: the full sha, or None when the remote has no such branch.
+    :raises subprocess.CalledProcessError: when the remote can't be reached.
+    """
+    output = run(
+        ["git", "ls-remote", url, f"refs/heads/{branch}"], check=True, quiet=True
+    )
+    if not output:
+        return None
+    return output.split()[0]
+
+
 def get_remotes(git_dir: str | Path) -> dict[str, str]:
     """Return the repo's remotes as a mapping of remote name to fetch URL."""
     output = run(["git", "-C", str(git_dir), "remote", "-v"], check=True)

@@ -1,8 +1,10 @@
+import subprocess
 from functools import partial
 from itertools import chain
 
 import click
 from rich.console import Console
+from rich.text import Text
 
 from ..utils import gh, git, path, proj, ui
 from ..utils import pending_merge as pm_utils
@@ -15,6 +17,9 @@ from ..utils.config import config
 from . import pending
 
 console = Console()
+
+#: Marks a pinned base left where it was, for a reason worth reading.
+PINNED_ICON = Text("!", style="yellow")
 
 
 @click.group()
@@ -280,9 +285,24 @@ def push(submodule_path, target_branch=None):
     " pending merges. This is the default behavior. With --no-aggregate, those"
     " submodules are skipped.",
 )
+@click.option(
+    "--bump-pinned/--no-bump-pinned",
+    "bump_pinned",
+    is_flag=True,
+    default=True,
+    help="Move the base of the pending merges pinned to a commit (rather than"
+    " following a branch) to the latest commit of the project's Odoo version"
+    " branch, or of --force-branch, before re-aggregating. This is the default"
+    " behavior.",
+)
 @jobs_option
 def upgrade(
-    submodule_path, force_branch, clean_pending, aggregate, jobs=DEFAULT_MAX_WORKERS
+    submodule_path,
+    force_branch,
+    clean_pending,
+    aggregate,
+    bump_pinned,
+    jobs=DEFAULT_MAX_WORKERS,
 ):
     """Upgrade submodules to their latest remote commit.
 
@@ -293,6 +313,9 @@ def upgrade(
     pending merges are left as they are, and with --no-aggregate the submodules
     that still have pending merges are skipped instead of being re-aggregated.
 
+    Pending merges whose base is pinned to a commit get it moved to the latest
+    commit of their branch first; --no-bump-pinned leaves it where it is.
+
     Several submodules are handled at a time; pass `--jobs 1` to get them one
     after the other.
     """
@@ -302,6 +325,19 @@ def upgrade(
         submodule.path: pm_utils.Repo(submodule.path, path_check=False)
         for submodule in submodules
     }
+    branch = force_branch or proj.get_project_manifest_key("odoo_version")
+    if aggregate:
+        # Nothing re-aggregated, nothing built on the pinned commit.
+        _bump_pinned_bases(
+            {
+                repo: pinned_sha
+                for repo in repos.values()
+                if (pinned_sha := repo.pinned_base())
+            },
+            branch,
+            bump_pinned,
+            jobs=jobs,
+        )
     if clean_pending:
         # Before deciding anything: purging can empty a submodule's pending
         # merges entirely, and that is what says whether it gets a rebuilt
@@ -337,13 +373,12 @@ def upgrade(
         # A submodule tracking something other than the project's Odoo version
         # is usually a mistake and occasionally deliberate, so it is asked
         # about; naming a branch outright is already the answer.
-        odoo_version = proj.get_project_manifest_key("odoo_version")
         confirmed = []
         for submodule in upgrading:
-            if submodule.branch and submodule.branch != odoo_version:
+            if submodule.branch and submodule.branch != branch:
                 ui.echo(
                     f"WARNING: {submodule.path} branch is {submodule.branch}"
-                    f" (expected {odoo_version})"
+                    f" (expected {branch})"
                 )
                 if not ui.ask_confirmation(f"Upgrade {submodule.path} anyway?"):
                     continue
@@ -378,6 +413,58 @@ def upgrade(
         jobs=jobs,
         title="Upgrading submodules to their latest remote commit",
     )
+
+
+def _bump_pinned_bases(pinned, branch, bump_pinned, jobs=DEFAULT_MAX_WORKERS):
+    """Move the pinned bases of the pending merges to the tip of ``branch``.
+
+    :param pinned: the commit each repo's pending merges are pinned to.
+
+    Re-aggregating on the commit the base is pinned to would rebuild the very
+    same branch. Done before purging, so the purge and the rebuild both work
+    on the bumped file; a submodule the purge then leaves with no pending
+    merge is upgraded to its branch anyway.
+    """
+    if not bump_pinned:
+        for repo, pinned_sha in pinned.items():
+            ui.echo(
+                f"WARNING: {repo.path} pending merges are pinned at"
+                f" {pinned_sha[:12]}: re-aggregating them on that same commit",
+                fg="yellow",
+            )
+        return
+    _run_submodule_tasks(
+        {
+            str(repo.path): partial(_bump_task, repo, pinned_sha, branch)
+            for repo, pinned_sha in pinned.items()
+        },
+        jobs=jobs,
+        title="Bumping pinned pending merges",
+    )
+
+
+def _bump_task(repo, pinned_sha, branch, progress):
+    progress.set_status(f"checking {branch}")
+    # None of these failures is worth stopping the upgrade for: the pending
+    # merges are re-aggregated on the commit they were pinned to.
+    try:
+        latest_sha = repo.get_base_branch_head(branch)
+    except ValueError as exc:
+        progress.log(str(exc))
+        progress.set_outcome("no remote", icon=PINNED_ICON)
+        return
+    except subprocess.CalledProcessError as exc:
+        progress.log(exc.stderr or str(exc))
+        progress.set_outcome("remote unreachable", icon=PINNED_ICON)
+        return
+    if not latest_sha:
+        progress.set_outcome(f"no branch {branch}", icon=PINNED_ICON)
+        return
+    if latest_sha.startswith(pinned_sha):
+        progress.set_outcome("up to date")
+        return
+    repo.set_base_ref(latest_sha)
+    progress.set_outcome(f"{pinned_sha[:12]} → {latest_sha[:12]}")
 
 
 def _rebuild_task(repo, target_branch, progress):

@@ -22,6 +22,8 @@ from odoo_tools.utils.config import config
 
 from .common import (
     GITMODULES,
+    PINNED_MERGE_FILE_TMPL,
+    PINNED_SHA,
     MockSubprocessRun,
     assert_no_chdir,
     mock_pending_merge_repo_paths,
@@ -2417,3 +2419,60 @@ def test_purge_repos_checks_the_same_patch_in_two_submodules(project):
         pending.purge_repos(repos, jobs=2)
     patched = sorted(name for name, shortcut in asked if shortcut == "odoo/odoo#215486")
     assert patched == ["edi", "web"]
+
+
+@pytest.mark.parametrize(
+    ("tmpl", "expected"),
+    [
+        (PINNED_MERGE_FILE_TMPL, PINNED_SHA),
+        # following a branch
+        (None, None),
+    ],
+)
+def test_pinned_base(project, tmpl, expected):
+    kwargs = {"tmpl": tmpl} if tmpl else {}
+    mock_pending_merge_repo_paths("edi", **kwargs)
+    assert Repo("edi").pinned_base() == expected
+
+
+def test_pinned_base_without_pending_merges(project):
+    assert Repo("edi", path_check=False).pinned_base() is None
+
+
+def test_get_base_branch_head(project):
+    mock_pending_merge_repo_paths("edi", tmpl=PINNED_MERGE_FILE_TMPL)
+    with mock.patch.object(
+        pm_utils.git, "get_remote_branch_head", return_value="b" * 40
+    ) as mock_head:
+        assert Repo("edi").get_base_branch_head("16.0") == "b" * 40
+    # asked of the base merge's remote, as the merges file declares it
+    mock_head.assert_called_once_with("git@github.com:OCA/edi.git", "16.0")
+
+
+def test_set_base_ref_keeps_the_comments(project):
+    mock_pending_merge_repo_paths("edi", tmpl=PINNED_MERGE_FILE_TMPL)
+    repo = Repo("edi")
+    repo.set_base_ref("b" * 40)
+    assert repo.abs_merges_path.read_text() == dedent(
+        f"""\
+        ../odoo/external-src/edi:
+          remotes:
+            camptocamp: git@github.com:camptocamp/edi.git
+            OCA: git@github.com:OCA/edi.git
+          target: camptocamp merge-branch-1234-master
+          merges:
+          # pinned: do not move it without testing the migration
+          - OCA {"b" * 40}
+          - OCA refs/pull/774/head
+        """
+    )
+
+
+def test_get_base_branch_head_undeclared_remote(project):
+    mock_pending_merge_repo_paths("edi", tmpl=PINNED_MERGE_FILE_TMPL)
+    repo = Repo("edi")
+    config = repo.merges_config()
+    del config["remotes"]["OCA"]
+    repo.update_merges_config(config)
+    with pytest.raises(ValueError, match="Remote OCA is not declared"):
+        repo.get_base_branch_head("16.0")
