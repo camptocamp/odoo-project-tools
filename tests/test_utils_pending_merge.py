@@ -790,7 +790,7 @@ def test_remove_pending_patch_v1():
     """
     mock_pending_merge_repo_paths(name, tmpl=tmpl)
     repo = Repo(name, path_check=False)
-    repo.remove_pending_pull_from_patches("OCA", "1469")
+    repo.remove_pending_pull("OCA", "1469")
     shell_command_after = repo.merges_config().get("shell_command_after", [])
     assert not shell_command_after
 
@@ -894,6 +894,231 @@ def test_add_pending_pull_request_patch():
         """
     )
     assert repo.abs_merges_path.read_text() == expected
+
+
+PATCH_1469 = (
+    "curl -sSL https://github.com/OCA/edi/pull/1469.patch"
+    " | git am -3 --keep-non-patch --exclude '*requirements.txt'"
+)
+PATCH_774 = (
+    "curl -sSL https://github.com/OCA/edi/pull/774.patch"
+    " | git am -3 --keep-non-patch --exclude '*requirements.txt'"
+)
+BOTH_MODES_TMPL = f"""\
+../{{ext_src_rel_path}}/{{repo_name}}:
+  remotes:
+    camptocamp: git@github.com:camptocamp/{{repo_name}}.git
+    {{org_name}}: git@github.com:{{org_name}}/{{repo_name}}.git
+  target: camptocamp merge-branch-{{pid}}-master
+  merges:
+  - {{org_name}} 14.0
+  - {{org_name}} refs/pull/774/head
+  shell_command_after:
+  - {PATCH_1469}
+"""
+
+
+def _mock_pull_api(rsps, pull_id, base_ref="14.0"):
+    rsps.add(
+        responses.GET,
+        f"https://api.github.com/repos/OCA/edi/pulls/{pull_id}",
+        json={"base": {"ref": base_ref}},
+        status=200,
+    )
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.project_setup(proj_tmpl_ver=1)
+@pytest.mark.parametrize(
+    "pull_id, patch",
+    [(774, False), (1469, True)],
+)
+def test_add_pending_pr_already_added_in_the_same_mode(pull_id, patch):
+    """Adding a PR again the same way leaves the file untouched."""
+    mock_pending_merge_repo_paths("edi", tmpl=BOTH_MODES_TMPL)
+    repo = Repo("edi", path_check=False)
+    before = repo.abs_merges_path.read_text()
+    with mock.patch.object(pm_utils.ui, "ask_confirmation") as ask:
+        assert repo.add_pending_pull_request("OCA", pull_id, patch=patch)
+    ask.assert_not_called()
+    assert repo.abs_merges_path.read_text() == before
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.project_setup(proj_tmpl_ver=1)
+def test_add_pending_pr_as_patch_switches_an_existing_merge():
+    """Adding as a patch a PR already merged as a ref moves it to the patches."""
+    mock_pending_merge_repo_paths("edi", tmpl=BOTH_MODES_TMPL)
+    repo = Repo("edi", path_check=False)
+    with (
+        responses.RequestsMock() as rsps,
+        mock.patch.object(pm_utils.ui, "ask_confirmation", return_value=True),
+    ):
+        _mock_pull_api(rsps, 774)
+        repo.add_pending_pull_request("OCA", 774, patch=True)
+    conf = repo.merges_config()
+    assert conf["merges"] == ["OCA 14.0"]
+    assert conf["shell_command_after"] == [PATCH_1469, PATCH_774]
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.project_setup(proj_tmpl_ver=1)
+def test_add_pending_pr_as_merge_switches_an_existing_patch():
+    """Adding as a merge a PR already applied as a patch moves it to the merges."""
+    mock_pending_merge_repo_paths("edi", tmpl=BOTH_MODES_TMPL)
+    repo = Repo("edi", path_check=False)
+    with (
+        responses.RequestsMock() as rsps,
+        mock.patch.object(pm_utils.ui, "ask_confirmation", return_value=True),
+    ):
+        _mock_pull_api(rsps, 1469)
+        repo.add_pending_pull_request("OCA", 1469)
+    conf = repo.merges_config()
+    assert conf["merges"] == [
+        "OCA 14.0",
+        "OCA refs/pull/774/head",
+        "OCA refs/pull/1469/head",
+    ]
+    assert not conf.get("shell_command_after")
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.project_setup(proj_tmpl_ver=1)
+@pytest.mark.parametrize(
+    "pull_id, patch",
+    [(774, True), (1469, False)],
+)
+def test_add_pending_pr_in_the_other_mode_aborts_when_declined(pull_id, patch):
+    """Declining the switch leaves the file untouched."""
+    mock_pending_merge_repo_paths("edi", tmpl=BOTH_MODES_TMPL)
+    repo = Repo("edi", path_check=False)
+    before = repo.abs_merges_path.read_text()
+    with (
+        mock.patch.object(pm_utils.ui, "ask_confirmation", return_value=False),
+        pytest.raises(Exit),
+    ):
+        repo.add_pending_pull_request("OCA", pull_id, patch=patch)
+    assert repo.abs_merges_path.read_text() == before
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.project_setup(proj_tmpl_ver=1)
+def test_add_pending_pr_switch_keeps_the_entry_when_aborted_while_adding():
+    """Aborting after agreeing to the switch keeps the PR as it was."""
+    mock_pending_merge_repo_paths("edi", tmpl=BOTH_MODES_TMPL)
+    repo = Repo("edi", path_check=False)
+    before = repo.abs_merges_path.read_text()
+    with (
+        responses.RequestsMock() as rsps,
+        # Agree to the switch, then decline the base branch mismatch
+        mock.patch.object(pm_utils.ui, "ask_confirmation", side_effect=[True, False]),
+        pytest.raises(Exit),
+    ):
+        _mock_pull_api(rsps, 774, base_ref="13.0")
+        repo.add_pending_pull_request("OCA", 774, patch=True)
+    assert repo.abs_merges_path.read_text() == before
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.project_setup(proj_tmpl_ver=1)
+def test_remove_pending_pr_added_both_as_merge_and_patch():
+    """Removing a PR drops it from both the merges and the patches."""
+    tmpl = BOTH_MODES_TMPL + f"  - {PATCH_774}\n"
+    mock_pending_merge_repo_paths("edi", tmpl=tmpl)
+    repo = Repo("edi", path_check=False)
+    repo.remove_pending_pull("OCA", 774)
+    conf = repo.merges_config()
+    assert conf["merges"] == ["OCA 14.0"]
+    assert conf["shell_command_after"] == [PATCH_1469]
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.project_setup(proj_tmpl_ver=1)
+def test_add_pending_pr_switch_merge_from_a_remote_named_differently():
+    """The merge goes even when its remote is not named like the GitHub owner."""
+    tmpl = """\
+../{ext_src_rel_path}/{repo_name}:
+  remotes:
+    camptocamp: git@github.com:camptocamp/{repo_name}.git
+    oca: git@github.com:OCA/{repo_name}.git
+  target: camptocamp merge-branch-{pid}-master
+  merges:
+  - oca 14.0
+  - oca pull/774/head
+"""
+    mock_pending_merge_repo_paths("edi", tmpl=tmpl)
+    repo = Repo("edi", path_check=False)
+    with (
+        responses.RequestsMock() as rsps,
+        mock.patch.object(pm_utils.ui, "ask_confirmation", return_value=True),
+    ):
+        _mock_pull_api(rsps, 774)
+        repo.add_pending_pull_request("OCA", 774, patch=True)
+    conf = repo.merges_config()
+    assert conf["merges"] == ["oca 14.0"]
+    assert conf["shell_command_after"] == [PATCH_774]
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.project_setup(proj_tmpl_ver=1)
+def test_remove_pending_pr_patch_leaves_the_same_number_from_another_owner():
+    """Removing OCA/edi#774 keeps the patch of someone/edi#774."""
+    fork_patch_774 = PATCH_774.replace("/OCA/", "/someone/")
+    tmpl = BOTH_MODES_TMPL + f"  - {fork_patch_774}\n  - {PATCH_774}\n"
+    mock_pending_merge_repo_paths("edi", tmpl=tmpl)
+    repo = Repo("edi", path_check=False)
+    repo.remove_pending_pull("OCA", 774)
+    conf = repo.merges_config()
+    assert conf["merges"] == ["OCA 14.0"]
+    assert conf["shell_command_after"] == [PATCH_1469, fork_patch_774]
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.project_setup(proj_tmpl_ver=1)
+def test_add_pending_pr_ignores_the_same_number_from_another_repo():
+    """A patch of OCA/server-tools#774 is not taken for OCA/edi#774."""
+    other_repo_patch = PATCH_774.replace("/edi/", "/server-tools/")
+    tmpl = BOTH_MODES_TMPL.replace("  - {org_name} refs/pull/774/head\n", "")
+    tmpl += f"  - {other_repo_patch}\n"
+    mock_pending_merge_repo_paths("edi", tmpl=tmpl)
+    repo = Repo("edi", path_check=False)
+    with (
+        responses.RequestsMock() as rsps,
+        mock.patch.object(pm_utils.ui, "ask_confirmation") as ask,
+    ):
+        _mock_pull_api(rsps, 774)
+        repo.add_pending_pull_request("OCA", 774)
+    ask.assert_not_called()
+    conf = repo.merges_config()
+    assert conf["merges"] == ["OCA 14.0", "OCA refs/pull/774/head"]
+    assert conf["shell_command_after"] == [PATCH_1469, other_repo_patch]
+
+
+def test_remove_pending_pr_with_mismatched_github_repo(project):
+    """A submodule gathering several GitHub repos is reached through each name."""
+    mock_pending_merge_repo_paths(
+        "src",
+        tmpl=dedent(
+            """
+            ../odoo/src:
+              remotes:
+                camptocamp: git@github.com:camptocamp/odoo.git
+                oca: git@github.com:OCA/OCB.git
+                odoo: git@github.com:odoo/odoo.git
+              target: camptocamp merge-branch-{pid}-master
+              merges:
+              - oca 17.0
+              - oca refs/pull/100/head
+              shell_command_after:
+              - curl -sSL https://github.com/odoo/odoo/pull/215486.patch | git am -3
+            """
+        ),
+    )
+    Repo("odoo", path_check=False).remove_pending_pull("odoo", 215486)
+    Repo("ocb", path_check=False).remove_pending_pull("OCA", 100)
+    conf = Repo("src").merges_config()
+    assert conf["merges"] == ["oca 17.0"]
+    assert not conf.get("shell_command_after")
 
 
 @pytest.mark.usefixtures("project")
@@ -1710,6 +1935,7 @@ def _make_pending(repo, pr_id):
         owner="OCA",
         pr=pr_id,
         is_patch=False,
+        line=f"OCA refs/pull/{pr_id}/head",
     )
 
 
