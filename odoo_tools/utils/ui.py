@@ -18,7 +18,7 @@ import click
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.progress import Progress, ProgressColumn, Task, TextColumn
-from rich.prompt import Confirm
+from rich.prompt import Confirm, IntPrompt, Prompt
 from rich.spinner import Spinner
 from rich.table import Column, Table
 from rich.text import Text
@@ -46,6 +46,18 @@ def ask_confirmation(message, default=False):
     # Text rather than a string: rich reads a string as markup, and a message
     # quoting a path or a branch may well contain a ``[``.
     return Confirm.ask(Text(message), default=default)
+
+
+def ask_question(message, type=str, **prompt_kwargs):
+    """Ask a question and return the answer, converted to ``type``.
+
+    An answer that doesn't convert is asked again. ``prompt_kwargs`` go to
+    rich's ``Prompt.ask``: ``default``, ``choices``, ``password``...
+    """
+    prompts = {str: Prompt, int: IntPrompt}
+    if type not in prompts:
+        raise TypeError(f"Can't ask for an answer of type {type!r}")
+    return prompts[type].ask(Text(message), **prompt_kwargs)
 
 
 def ask_or_abort(message):
@@ -83,14 +95,6 @@ def echo(msg, *pa, **kw):
     if kw.get("fg"):
         cmd = click.secho
     cmd(msg, *pa, **kw)
-
-
-def ask_question(message, **prompt_kwargs):
-    """Ask a question and return the answer
-
-    Wrapper around ``click.prompt()``
-    """
-    return click.prompt(message, **prompt_kwargs)
 
 
 # ── running tasks in parallel ────────────────────────────────────────────────

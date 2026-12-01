@@ -465,8 +465,10 @@ class Repo:
         # TODO propose a default comment format
         comment = ""
         if not skip_questions:
-            comment = input(
-                "Comment? (would appear just above new pending merge, optional):\n"
+            comment = ui.ask_question(
+                "Comment? (would appear just above new pending merge, optional)",
+                default="",
+                show_default=False,
             )
         conf["shell_command_after"].extend([fetch_commit_line, pending_mrg_line])
         # Add a comment in the list of shell commands
@@ -797,8 +799,8 @@ def get_new_remote_url(repo: Repo, force_remote: str | bool = False):
                 " Please provide it manually."
             )
             default_repo = repo.name.replace("_", "-")
-            new_namespace = input("Namespace [OCA]: ") or "OCA"
-            new_repo = input(f"Repo name [{default_repo}]: ") or default_repo
+            new_namespace = ui.ask_question("Namespace", default="OCA")
+            new_repo = ui.ask_question("Repo name", default=default_repo)
             new_remote_url = Repo.build_ssh_url(new_namespace, new_repo)
         else:
             parent = info.get("parent", {})
