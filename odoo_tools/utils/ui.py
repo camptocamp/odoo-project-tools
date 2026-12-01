@@ -18,6 +18,7 @@ import click
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.progress import Progress, ProgressColumn, Task, TextColumn
+from rich.prompt import Confirm
 from rich.spinner import Spinner
 from rich.table import Column, Table
 from rich.text import Text
@@ -40,10 +41,11 @@ def warn(msg):
     err_console.print(f"Warning: {msg}", style="yellow")
 
 
-def ask_confirmation(message):
-    """Gently ask user's opinion."""
-    r = input(message + " (y/N) ")
-    return r in ("y", "Y", "yes")
+def ask_confirmation(message, default=False):
+    """Ask a yes/no question, re-asking until the answer is one of them."""
+    # Text rather than a string: rich reads a string as markup, and a message
+    # quoting a path or a branch may well contain a ``[``.
+    return Confirm.ask(Text(message), default=default)
 
 
 def ask_or_abort(message):
