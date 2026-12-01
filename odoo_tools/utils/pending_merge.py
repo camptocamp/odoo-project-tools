@@ -42,6 +42,9 @@ class PendingPR:
     owner: str
     pr: int
     is_patch: bool
+    # The item of the merges file this pull request comes from: a ``merges``
+    # line, or a ``shell_command_after`` line when ``is_patch``.
+    line: str
     # GitHub repo name; can differ from the local submodule directory name
     # (``self._repo.name``). Defaults to it when unspecified.
     repo: str | None = None
@@ -88,10 +91,8 @@ class PendingPR:
 
     def remove_from_merges_file(self) -> None:
         """Drop this pull request from its repo's pending-merges file."""
-        if self.is_patch:
-            self._repo.remove_pending_pull_from_patches(self.owner, self.pr)
-        else:
-            self._repo.remove_pending_pull_from_merges(self.owner, self.pr)
+        key = "shell_command_after" if self.is_patch else "merges"
+        self._repo.remove_merges_file_item(key, self.line)
 
     def enrich_with_github(self) -> None:
         """Fetch the PR's GitHub state and update this instance in place.
@@ -331,9 +332,24 @@ class Repo:
                 "Sorry, adding a pending Pull Request to Odoo repositories is not "
                 "supported. Please add a pending commit instead."
             )
+        if existing := self._find_pending_pull_requests(upstream, pull_id):
+            if any(pull.is_patch == patch for pull in existing):
+                ui.echo(f"{existing[0].shortcut} is already in {self.abs_merges_path}")
+                return True
+            current, requested = ("merge", "patch") if patch else ("patch", "merge")
+            ui.ask_or_abort(
+                f"{existing[0].shortcut} is already added as a {current}"
+                f" in {self.abs_merges_path}. Switch it to a {requested}?"
+            )
         if patch:
-            return self._add_pending_pull_request_patch(upstream, pull_id)
-        return self._add_pending_pull_request(upstream, pull_id)
+            self._add_pending_pull_request_patch(upstream, pull_id)
+        else:
+            self._add_pending_pull_request(upstream, pull_id)
+        # The entries of the other mode go only once the new one is in, so
+        # that aborting while adding it does not lose the pull request.
+        for pull in existing:
+            pull.remove_from_merges_file()
+        return True
 
     def _prepare_pending_pull_request_comment_lines(
         self, upstream, pull_id
@@ -368,12 +384,6 @@ class Repo:
     def _add_pending_pull_request(self, upstream, pull_id):
         conf = self.merges_config()
         pending_mrg_line = f"{upstream} refs/pull/{pull_id}/head"
-        if pending_mrg_line in conf.get("merges", {}):
-            ui.echo(
-                f"Requested pending merge is already mentioned in {self.abs_merges_path} "
-            )
-            return True
-
         comment = self._prepare_pending_pull_request_comment_lines(upstream, pull_id)
 
         known_remotes = conf["remotes"]
@@ -396,12 +406,6 @@ class Repo:
         patch_url = f"https://github.com/{upstream}/{self.name}/pull/{pull_id}.patch"
         line = f"curl -sSL {patch_url} | git am -3 --keep-non-patch --exclude '*requirements.txt'"
         patches = conf.get("shell_command_after") or CommentedSeq()
-        if line in patches:
-            ui.echo(
-                f"{self.abs_merges_path} already contains a reference to {patch_url}"
-            )
-            return True
-
         comment = self._prepare_pending_pull_request_comment_lines(upstream, pull_id)
 
         # Append the new patch at the end of the list, keeping the comment
@@ -499,57 +503,47 @@ class Repo:
         self.update_merges_config(conf)
         print(f"✨ cherry pick {upstream}/{commit_sha} has been removed")
 
+    def _find_pending_pull_requests(self, upstream, pull_id) -> list[PendingPR]:
+        """Return every entry of a pull request, as a merge and as a patch.
+
+        ``self.name`` is the GitHub repo of the pull request: a submodule whose
+        merges file gathers several GitHub repos (``src`` pulls from both
+        ``OCA/OCB`` and ``odoo/odoo``) is reached through each of their names.
+        """
+        return [
+            pull
+            for pull in self._iter_pending_pull_requests()
+            if pull.owner.lower() == upstream.lower()
+            and (pull.repo or self.name).lower() == self.name.lower()
+            and pull.pr == int(pull_id)
+        ]
+
     def remove_pending_pull(self, upstream, pull_id):
-        """Drop a pull request, whether it is merged as a ref or applied as a patch."""
-        for pull in self._iter_pending_pull_requests():
-            if pull.owner.lower() == upstream.lower() and pull.pr == int(pull_id):
-                pull.remove_from_merges_file()
-                return
-        ui.exit_msg(
-            f"No pending merge or patch of {upstream}/{self.name}#{pull_id}"
-            f" found in {self.abs_merges_path}"
-        )
-
-    def remove_pending_pull_from_merges(self, upstream, pull_id):
-        with _merges_file_lock:
-            self._remove_pending_pull(upstream, pull_id)
-
-    def _remove_pending_pull(self, upstream, pull_id):
-        conf = self.merges_config()
-        line_to_drop = f"{upstream} refs/pull/{pull_id}/head"
-        if line_to_drop not in conf["merges"]:
+        """Drop a pull request, whether it is merged as a ref, applied as a
+        patch, or both."""
+        pulls = self._find_pending_pull_requests(upstream, pull_id)
+        if not pulls:
             ui.exit_msg(
-                f"No such reference found in {self.abs_merges_path},"
-                " having troubles removing that:\n"
-                f"Looking for: {line_to_drop}"
+                f"No pending merge or patch of {upstream}/{self.name}#{pull_id}"
+                f" found in {self.abs_merges_path}"
             )
-        remove_seq_item_with_comments(conf["merges"], line_to_drop)
-        self.update_merges_config(conf)
+        for pull in pulls:
+            pull.remove_from_merges_file()
 
-    def remove_pending_pull_from_patches(self, upstream, pull_id):
+    def remove_merges_file_item(self, key, item):
+        """Drop ``item`` and its comments from the ``key`` list of the merges file."""
         with _merges_file_lock:
-            self._remove_pending_pull_from_patches(upstream, pull_id)
-
-    def _remove_pending_pull_from_patches(self, upstream, pull_id):
-        conf = self.merges_config()
-        patches = conf.get("shell_command_after") or []
-        if not patches:
-            return
-        line_bit_to_drop = f"pull/{pull_id}.patch"
-        found = False
-        for line in patches:
-            if line_bit_to_drop in line:
-                remove_seq_item_with_comments(patches, line)
-                found = True
-                break
-        if not found:
-            ui.exit_msg(
-                f"No such reference found in {self.abs_merges_path},"
-                " having troubles removing that:\n"
-                f"Looking for: {line_bit_to_drop}"
-            )
-        conf["shell_command_after"] = patches if patches else None
-        self.update_merges_config(conf)
+            conf = self.merges_config()
+            items = conf.get(key) or []
+            if item not in items:
+                ui.exit_msg(
+                    f"No such reference found in {self.abs_merges_path},"
+                    " having troubles removing that:\n"
+                    f"Looking for: {item}"
+                )
+            remove_seq_item_with_comments(items, item)
+            conf[key] = items or None
+            self.update_merges_config(conf)
 
     # aggregator API
     def run_aggregate(self, **kwargs):
@@ -598,6 +592,7 @@ class Repo:
                 repo=github_repo,
                 pr=int(pull_match.group(1)),
                 is_patch=False,
+                line=str(merge_line),
             )
         for line in merges_config.get("shell_command_after") or []:
             if ".patch" not in line or "git am" not in line:
@@ -613,6 +608,7 @@ class Repo:
                 repo=info["repo_name"],
                 pr=int(info["entity_id"]),
                 is_patch=True,
+                line=str(line),
             )
 
     def purge_merged_prs(self) -> Iterator[PendingPR]:
