@@ -326,25 +326,45 @@ def upgrade(
         for submodule in submodules
     }
     branch = force_branch or proj.get_project_manifest_key("odoo_version")
-    if aggregate:
-        # Nothing re-aggregated, nothing built on the pinned commit.
-        _bump_pinned_bases(
-            {
-                repo: pinned_sha
-                for repo in repos.values()
-                if (pinned_sha := repo.pinned_base())
-            },
-            branch,
-            bump_pinned,
-            jobs=jobs,
-        )
+    pinned = {
+        repo: pinned_sha
+        for repo in repos.values()
+        if (pinned_sha := repo.pinned_base())
+    }
+    # Nothing re-aggregated, nothing worth bumping. The pin is still behind,
+    # and the next aggregation builds on it.
+    left_behind = (
+        _bump_pinned_bases(pinned, branch, jobs=jobs)
+        if aggregate and bump_pinned
+        else set(pinned)
+    )
+    for repo, pinned_sha in pinned.items():
+        consequences = []
+        if repo in left_behind and aggregate:
+            consequences.append("re-aggregating them on that same commit")
+        if repo in left_behind and clean_pending:
+            # A pull request merged after the pinned commit is not in it:
+            # dropped from the pending merges, its change would be missing from
+            # the consolidation branch built on that commit.
+            consequences.append("keeping their merged pull requests")
+        if consequences:
+            ui.echo(
+                f"WARNING: {repo.path} pending merges are pinned at"
+                f" {pinned_sha[:12]}: {', '.join(consequences)}",
+                fg="yellow",
+            )
     if clean_pending:
         # Before deciding anything: purging can empty a submodule's pending
         # merges entirely, and that is what says whether it gets a rebuilt
         # consolidation branch or an upgrade to the latest remote commit.
         # Shared with `otools-pending clean`, down to the grid it draws.
         pending.purge_repos(
-            [repo for repo in repos.values() if repo.has_pending_merges()], jobs=jobs
+            [
+                repo
+                for repo in repos.values()
+                if repo.has_pending_merges() and repo not in left_behind
+            ],
+            jobs=jobs,
         )
         # A pull request GitHub could not be reached about stays pending, which
         # is the safe way round: the submodule keeps its consolidation branch
@@ -415,7 +435,7 @@ def upgrade(
     )
 
 
-def _bump_pinned_bases(pinned, branch, bump_pinned, jobs=DEFAULT_MAX_WORKERS):
+def _bump_pinned_bases(pinned, branch, jobs=DEFAULT_MAX_WORKERS):
     """Move the pinned bases of the pending merges to the tip of ``branch``.
 
     :param pinned: the commit each repo's pending merges are pinned to.
@@ -424,47 +444,45 @@ def _bump_pinned_bases(pinned, branch, bump_pinned, jobs=DEFAULT_MAX_WORKERS):
     same branch. Done before purging, so the purge and the rebuild both work
     on the bumped file; a submodule the purge then leaves with no pending
     merge is upgraded to its branch anyway.
+
+    :returns: the repos whose pin is left behind the tip of ``branch``.
     """
-    if not bump_pinned:
-        for repo, pinned_sha in pinned.items():
-            ui.echo(
-                f"WARNING: {repo.path} pending merges are pinned at"
-                f" {pinned_sha[:12]}: re-aggregating them on that same commit",
-                fg="yellow",
-            )
-        return
+    # Collected the other way round, so a repo is left behind unless its task
+    # says otherwise.
+    at_tip = set()
     _run_submodule_tasks(
         {
-            str(repo.path): partial(_bump_task, repo, pinned_sha, branch)
+            str(repo.path): partial(_bump_task, repo, pinned_sha, branch, at_tip)
             for repo, pinned_sha in pinned.items()
         },
         jobs=jobs,
         title="Bumping pinned pending merges",
     )
+    return set(pinned) - at_tip
 
 
-def _bump_task(repo, pinned_sha, branch, progress):
+def _bump_task(repo, pinned_sha, branch, at_tip, progress):
     progress.set_status(f"checking {branch}")
     # None of these failures is worth stopping the upgrade for: the pending
     # merges are re-aggregated on the commit they were pinned to.
     try:
         latest_sha = repo.get_base_branch_head(branch)
+        failure = None if latest_sha else f"no branch {branch}"
     except ValueError as exc:
         progress.log(str(exc))
-        progress.set_outcome("no remote", icon=PINNED_ICON)
-        return
+        failure = "no remote"
     except subprocess.CalledProcessError as exc:
         progress.log(exc.stderr or str(exc))
-        progress.set_outcome("remote unreachable", icon=PINNED_ICON)
-        return
-    if not latest_sha:
-        progress.set_outcome(f"no branch {branch}", icon=PINNED_ICON)
+        failure = "remote unreachable"
+    if failure:
+        progress.set_outcome(failure, icon=PINNED_ICON)
         return
     if latest_sha.startswith(pinned_sha):
         progress.set_outcome("up to date")
-        return
-    repo.set_base_ref(latest_sha)
-    progress.set_outcome(f"{pinned_sha[:12]} → {latest_sha[:12]}")
+    else:
+        repo.set_base_ref(latest_sha)
+        progress.set_outcome(f"{pinned_sha[:12]} → {latest_sha[:12]}")
+    at_tip.add(repo)
 
 
 def _rebuild_task(repo, target_branch, progress):
