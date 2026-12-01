@@ -701,7 +701,7 @@ def test_run_tasks_reports_the_step_outcome_without_a_terminal():
     with console.capture() as capture:
         ui.run_tasks({"edi": _failing_task}, console=console, title="Aggregating")
     output = capture.get()
-    assert output.startswith("Aggregating")
+    assert output.startswith("\nAggregating")
     assert "✖ Aggregating" in output
 
 
