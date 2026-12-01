@@ -1126,12 +1126,13 @@ def _invoke_pinned_upgrade(project, options, head=LATEST_SHA):
     """Upgrade account-closing, whose pending merges are pinned.
 
     :return: the result, the base merge the aggregation ran on, the ls-remote
-        mock and the order the bump and the purge came in.
+        mock, the order the bump and the purge came in and the repos purged.
     """
     mock_pending_merge_repo_paths("account-closing", tmpl=PINNED_MERGE_FILE_TMPL)
     repo = submodule.pm_utils.Repo(SUBMODULES[0])
     aggregated_on = []
     events = []
+    purged = []
 
     def get_remote_branch_head(*args):
         events.append("bump")
@@ -1141,7 +1142,10 @@ def _invoke_pinned_upgrade(project, options, head=LATEST_SHA):
         mock.patch.object(
             submodule.pending,
             "purge_repos",
-            side_effect=lambda *a, **kw: events.append("purge"),
+            side_effect=lambda repos, **kw: (
+                events.append("purge"),
+                purged.extend(repo.name for repo in repos),
+            ),
         ),
         mock.patch.object(submodule.gh, "get_target_branch", return_value="branch"),
         patch_attr(
@@ -1161,7 +1165,11 @@ def _invoke_pinned_upgrade(project, options, head=LATEST_SHA):
     assert len(aggregated_on) == 1
     assert repo.merges_config()["merges"][0] == aggregated_on[0]
     return SimpleNamespace(
-        result=result, base=aggregated_on[0], head=mock_head, events=events
+        result=result,
+        base=aggregated_on[0],
+        head=mock_head,
+        events=events,
+        purged=purged,
     )
 
 
@@ -1182,6 +1190,33 @@ def test_upgrade_bumps_a_pinned_base_before_purging(project):
     """The purge and the rebuild both work on the bumped merges file."""
     run = _invoke_pinned_upgrade(project, [])
     assert run.events == ["bump", "purge"]
+
+
+@with_submodules
+@pytest.mark.parametrize(
+    "head", [LATEST_SHA, PINNED_SHA + "0" * 30], ids=["bumped", "up-to-date"]
+)
+def test_upgrade_purges_a_base_at_the_branch_tip(project, head):
+    run = _invoke_pinned_upgrade(project, [], head=head)
+    assert run.purged == ["account-closing"]
+    assert "keeping their merged pull requests" not in run.result.output
+
+
+@with_submodules
+@pytest.mark.parametrize(
+    "options,head",
+    [(["--no-bump-pinned"], LATEST_SHA), ([], None)],
+    ids=["no-bump-pinned", "no-branch"],
+)
+def test_upgrade_does_not_purge_a_base_left_pinned(project, options, head):
+    """A pull request merged after the pinned commit is not in it: dropped,
+    its change would be missing from the branch rebuilt on that commit."""
+    run = _invoke_pinned_upgrade(project, options, head=head)
+    assert run.purged == []
+    assert (
+        f"pinned at {PINNED_SHA}: re-aggregating them on that same commit,"
+        " keeping their merged pull requests"
+    ) in run.result.output
 
 
 @with_submodules
@@ -1220,7 +1255,7 @@ def test_upgrade_pinned_base_remote_unreachable(project):
     """Nor does a remote that can't be reached fail the whole upgrade."""
     mock_pending_merge_repo_paths("account-closing", tmpl=PINNED_MERGE_FILE_TMPL)
     with (
-        mock.patch.object(submodule.pending, "purge_repos"),
+        mock.patch.object(submodule.pending, "purge_repos") as mock_purge,
         mock.patch.object(submodule.gh, "get_target_branch", return_value="branch"),
         patch_attr(submodule.pm_utils.Repo, "rebuild_consolidation_branch"),
         mock.patch.object(
@@ -1236,3 +1271,21 @@ def test_upgrade_pinned_base_remote_unreachable(project):
     assert "remote unreachable" in result.output
     repo = submodule.pm_utils.Repo(SUBMODULES[0])
     assert repo.base_merge() == ("OCA", PINNED_SHA)
+    assert mock_purge.call_args.args[0] == []
+
+
+@with_submodules
+def test_upgrade_no_aggregate_does_not_purge_a_pinned_base(project):
+    """Not bumped, the pin is what the next aggregation builds on."""
+    mock_pending_merge_repo_paths("account-closing", tmpl=PINNED_MERGE_FILE_TMPL)
+    with (
+        mock.patch.object(submodule.pending, "purge_repos") as mock_purge,
+        mock.patch.object(submodule.git, "get_remote_branch_head") as mock_head,
+    ):
+        result = project.invoke(
+            submodule.upgrade, [SUBMODULES[0], "--no-aggregate"], catch_exceptions=False
+        )
+    assert result.exit_code == 0, result.output
+    mock_head.assert_not_called()
+    assert mock_purge.call_args.args[0] == []
+    assert "keeping their merged pull requests" in result.output
