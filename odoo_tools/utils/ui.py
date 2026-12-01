@@ -490,6 +490,11 @@ def run_tasks(
     # No point drawing a display nobody can see; the output is then echoed
     # line by line instead.
     live_display = console.is_terminal
+    # A blank line above the block sets it apart from whatever came before it.
+    # Above only, never below: consecutive blocks are then separated by one
+    # line rather than two, and what a command prints after a block -- a
+    # summary, a failure count -- stays attached to it.
+    console.print()
     heading = Heading(title) if title is not None else None
     if heading is not None and not live_display:
         console.print(title)
