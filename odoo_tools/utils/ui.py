@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import click
+from rich import get_console
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.progress import Progress, ProgressColumn, Task, TextColumn
@@ -43,6 +44,9 @@ def warn(msg):
 
 def ask_confirmation(message, default=False):
     """Ask a yes/no question, re-asking until the answer is one of them."""
+    # A blank line sets the question apart from whatever the command printed
+    # before it, so that it isn't lost at the bottom of that output.
+    get_console().print()
     # Text rather than a string: rich reads a string as markup, and a message
     # quoting a path or a branch may well contain a ``[``.
     return Confirm.ask(Text(message), default=default)
@@ -54,6 +58,9 @@ def ask_question(message, type=str, **prompt_kwargs):
     An answer that doesn't convert is asked again. ``prompt_kwargs`` go to
     rich's ``Prompt.ask``: ``default``, ``choices``, ``password``...
     """
+    # A blank line sets the question apart from whatever the command printed
+    # before it, so that it isn't lost at the bottom of that output.
+    get_console().print()
     prompts = {str: Prompt, int: IntPrompt}
     if type not in prompts:
         raise TypeError(f"Can't ask for an answer of type {type!r}")
