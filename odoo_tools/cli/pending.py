@@ -9,7 +9,6 @@ import arrow
 import click
 from rich.console import Console
 from rich.live import Live
-from rich.prompt import Confirm
 from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
@@ -221,7 +220,7 @@ def clean_pending(repo_paths=(), aggregate=None, jobs=DEFAULT_MAX_WORKERS):
     # was made explicit via the flag, ask first -- once for all of them.
     if aggregate is None:
         names = ", ".join(repo.name for repo in to_aggregate)
-        aggregate = Confirm.ask(
+        aggregate = ui.ask_confirmation(
             f"Re-aggregate {names}? This may pull new changes "
             "from the remaining pending merges",
             default=True,

@@ -6,7 +6,6 @@ from functools import partial
 import click
 from git import Repo as GitRepo
 from rich.console import Console
-from rich.prompt import Confirm
 
 from ..exceptions import ProjectConfigException
 from ..utils import gh, ui
@@ -281,14 +280,14 @@ def bump(
     release_notes = get_new_release_notes(repo, build_path("HISTORY.rst"))
     # Push the aggregated (pending-merge) branches to upstream
     if push_aggregated_branches is None:
-        push_aggregated_branches = Confirm.ask(
+        push_aggregated_branches = ui.ask_confirmation(
             "Push aggregated branches?", default=True
         )
     if push_aggregated_branches:
         _push_aggregated_branches(version=new_version, force=True, max_workers=jobs)
     # Resolve the commit decision now that the release files are ready to review
     if do_commit is None:
-        do_commit = Confirm.ask("Create the release commit?", default=True)
+        do_commit = ui.ask_confirmation("Create the release commit?", default=True)
     if do_commit:
         # Everything modified by the release process must be staged at this point
         if repo.is_dirty(index=False, untracked_files=False):
@@ -300,12 +299,12 @@ def bump(
         click.echo(f'{ui.ok_mark()} Committed "Release {new_version}"')
         # Resolve the tag decision
         if do_tag is None:
-            do_tag = Confirm.ask("Create the release tag?", default=True)
+            do_tag = ui.ask_confirmation("Create the release tag?", default=True)
         if do_tag:
             # If the tag already exists, ask before replacing it
             recreate = True
             if new_version in [tag.name for tag in repo.tags]:
-                recreate = Confirm.ask(
+                recreate = ui.ask_confirmation(
                     f'Tag "{new_version}" already exists. Re-create it?',
                     default=True,
                 )

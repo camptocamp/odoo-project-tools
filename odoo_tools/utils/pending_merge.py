@@ -8,7 +8,6 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import click
 import requests
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
@@ -312,7 +311,7 @@ class Repo:
         if upstream == "odoo" and ref == hashes[self.name.lower()]:
             return
         # Ask confirmation is required
-        if not skip_questions and not click.confirm(
+        if not skip_questions and not ui.ask_confirmation(
             f"The base merge for {self.name} ({base_merge}) is not up-to-date.\n"
             f"The base image current hash is {hashes[self.name.lower()]}.\n"
             f"Do you want to update it?",
