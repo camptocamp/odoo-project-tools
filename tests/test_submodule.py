@@ -1,6 +1,8 @@
+import subprocess
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -10,6 +12,8 @@ from odoo_tools.cli import submodule
 from odoo_tools.utils import os_exec, ui
 
 from .common import (
+    PINNED_MERGE_FILE_TMPL,
+    PINNED_SHA,
     MockSubprocessRun,
     assert_no_chdir,
     get_fixture_path,
@@ -1111,3 +1115,124 @@ def test_upgrade_leaves_an_unexpected_branch_alone_when_declined(project):
     assert result.exit_code == 0, result.output
     # only the one on the expected branch, which was never asked about
     assert [call.args[0] for call in mock_upgrade.call_args_list] == [SUBMODULES[1]]
+
+
+# ── upgrade, pending merges pinned to a commit ───────────────────────────────
+
+LATEST_SHA = "b" * 40
+
+
+def _invoke_pinned_upgrade(project, options, head=LATEST_SHA):
+    """Upgrade account-closing, whose pending merges are pinned.
+
+    :return: the result, the base merge the aggregation ran on, the ls-remote
+        mock and the order the bump and the purge came in.
+    """
+    mock_pending_merge_repo_paths("account-closing", tmpl=PINNED_MERGE_FILE_TMPL)
+    repo = submodule.pm_utils.Repo(SUBMODULES[0])
+    aggregated_on = []
+    events = []
+
+    def get_remote_branch_head(*args):
+        events.append("bump")
+        return head
+
+    with (
+        mock.patch.object(
+            submodule.pending,
+            "purge_repos",
+            side_effect=lambda *a, **kw: events.append("purge"),
+        ),
+        mock.patch.object(submodule.gh, "get_target_branch", return_value="branch"),
+        patch_attr(
+            submodule.pm_utils.Repo,
+            "run_aggregate",
+            lambda self, **kw: aggregated_on.append(self.merges_config()["merges"][0]),
+        ),
+        patch_attr(submodule.pm_utils.Repo, "push_to_remote"),
+        mock.patch.object(
+            submodule.git, "get_remote_branch_head", side_effect=get_remote_branch_head
+        ) as mock_head,
+    ):
+        result = project.invoke(
+            submodule.upgrade, [SUBMODULES[0], *options], catch_exceptions=False
+        )
+    assert result.exit_code == 0, result.output
+    assert len(aggregated_on) == 1
+    assert repo.merges_config()["merges"][0] == aggregated_on[0]
+    return SimpleNamespace(
+        result=result, base=aggregated_on[0], head=mock_head, events=events
+    )
+
+
+@with_submodules
+@pytest.mark.parametrize("options", [[], ["--bump-pinned"]])
+def test_upgrade_bumps_a_pinned_base(project, options):
+    """Re-aggregating on the commit it is pinned to would rebuild the same
+    branch: the pin moves to the latest commit first."""
+    run = _invoke_pinned_upgrade(project, options)
+    # the project's Odoo version, on the remote the base merge comes from
+    run.head.assert_called_once_with("git@github.com:OCA/account-closing.git", "16.0")
+    assert run.base == f"OCA {LATEST_SHA}"
+    assert f"{PINNED_SHA} → {LATEST_SHA[:12]}" in run.result.output
+
+
+@with_submodules
+def test_upgrade_bumps_a_pinned_base_before_purging(project):
+    """The purge and the rebuild both work on the bumped merges file."""
+    run = _invoke_pinned_upgrade(project, [])
+    assert run.events == ["bump", "purge"]
+
+
+@with_submodules
+def test_upgrade_bumps_a_pinned_base_to_the_forced_branch(project):
+    run = _invoke_pinned_upgrade(project, ["--force-branch", "17.0"])
+    assert run.head.call_args.args[1] == "17.0"
+    assert run.base == f"OCA {LATEST_SHA}"
+
+
+@with_submodules
+def test_upgrade_no_bump_pinned_warns(project):
+    run = _invoke_pinned_upgrade(project, ["--no-bump-pinned"])
+    run.head.assert_not_called()
+    assert run.base == f"OCA {PINNED_SHA}"
+    assert f"pinned at {PINNED_SHA}" in run.result.output
+
+
+@with_submodules
+def test_upgrade_pinned_base_already_latest(project):
+    run = _invoke_pinned_upgrade(project, [], head=PINNED_SHA + "0" * 30)
+    assert run.base == f"OCA {PINNED_SHA}"
+    assert "up to date" in run.result.output
+
+
+@with_submodules
+def test_upgrade_pinned_base_branch_not_found(project):
+    """A branch the remote does not have leaves the pin alone, and says so,
+    rather than failing the whole upgrade."""
+    run = _invoke_pinned_upgrade(project, [], head=None)
+    assert run.base == f"OCA {PINNED_SHA}"
+    assert "no branch 16.0" in run.result.output
+
+
+@with_submodules
+def test_upgrade_pinned_base_remote_unreachable(project):
+    """Nor does a remote that can't be reached fail the whole upgrade."""
+    mock_pending_merge_repo_paths("account-closing", tmpl=PINNED_MERGE_FILE_TMPL)
+    with (
+        mock.patch.object(submodule.pending, "purge_repos"),
+        mock.patch.object(submodule.gh, "get_target_branch", return_value="branch"),
+        patch_attr(submodule.pm_utils.Repo, "rebuild_consolidation_branch"),
+        mock.patch.object(
+            submodule.git,
+            "get_remote_branch_head",
+            side_effect=subprocess.CalledProcessError(128, "git ls-remote"),
+        ),
+    ):
+        result = project.invoke(
+            submodule.upgrade, [SUBMODULES[0]], catch_exceptions=False
+        )
+    assert result.exit_code == 0, result.output
+    assert "remote unreachable" in result.output
+    repo = submodule.pm_utils.Repo(SUBMODULES[0])
+    assert repo.base_merge() == ("OCA", PINNED_SHA)

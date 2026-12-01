@@ -957,3 +957,23 @@ def test_submodule_upgrade_says_where_the_branch_name_came_from():
     assert "16.0" in message
     assert "git@github.com:OCA/edi.git" in message
     assert ".gitmodules" in message
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        (f"{'a' * 40}\trefs/heads/19.0", "a" * 40),
+        # the remote has no such branch
+        ("", None),
+    ],
+)
+def test_get_remote_branch_head(output, expected):
+    with mock.patch("odoo_tools.utils.git.run", return_value=output) as mock_run:
+        sha = git_utils.get_remote_branch_head("git@github.com:odoo/odoo.git", "19.0")
+    assert sha == expected
+    assert mock_run.call_args.args[0] == [
+        "git",
+        "ls-remote",
+        "git@github.com:odoo/odoo.git",
+        "refs/heads/19.0",
+    ]

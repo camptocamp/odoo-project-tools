@@ -28,6 +28,9 @@ from .yaml import (
 
 logger = logging.getLogger(__name__)
 
+#: A base merge ref that is a commit rather than a branch.
+PINNED_REF_RE = re.compile(r"^[0-9a-f]{7,40}$", re.IGNORECASE)
+
 
 @dataclass(kw_only=True)
 class PendingPR:
@@ -346,6 +349,68 @@ class Repo:
         unrelated history and conflicts, applying its commits does not.
         """
         return self.path == self.odoo_src_rel_path and self.name == "odoo"
+
+    def base_merge(self) -> tuple[str, str] | None:
+        """Return the base merge as ``(remote, ref)``.
+
+        The base merge is the first ``merges`` entry, the ref the consolidation
+        branch is built on (e.g. ``OCA 19.0``).
+        """
+        if not self.abs_merges_path.exists():
+            return None
+        base_merge = next(iter(self.merges_config().get("merges") or []), None)
+        parts = str(base_merge).split() if base_merge else []
+        if len(parts) != 2:
+            return None
+        remote, ref = parts
+        return remote, ref
+
+    def pinned_base(self) -> str | None:
+        """Return the commit the base merge is pinned to, if it is one.
+
+        The base merge usually follows a branch (``OCA 19.0``), which every
+        aggregation takes at its latest commit; pinned to a commit instead
+        (``odoo 4f3a9c1...``), aggregating again rebuilds on the same one.
+
+        Template v2 pins odoo and enterprise to the commits of the base Docker
+        image, which :meth:`update_pending_merges_file_base_merge` keeps in
+        line: those are not reported here.
+        """
+        # TODO: proj_tmpl_ver=2 is deprecated
+        if self.template_version == 2 and self.name.lower() in ("odoo", "enterprise"):
+            return None
+        base_merge = self.base_merge()
+        if not base_merge or not PINNED_REF_RE.match(base_merge[1]):
+            return None
+        # Lowercase, as git spells the commits it reports.
+        return base_merge[1].lower()
+
+    def get_base_branch_head(self, branch: str) -> str | None:
+        """Return the commit ``branch`` points to on the base merge's remote.
+
+        :return: the full sha, or None when the remote has no such branch.
+        :raises ValueError: when there is no base merge, or its remote is not
+            declared in the merges file.
+        :raises subprocess.CalledProcessError: when the remote can't be reached.
+        """
+        base_merge = self.base_merge()
+        if not base_merge:
+            raise ValueError(f"No base merge found in {self.abs_merges_path}")
+        remote = base_merge[0]
+        url = (self.merges_config().get("remotes") or {}).get(remote)
+        if not url:
+            raise ValueError(f"Remote {remote} is not declared in {self.merges_path}")
+        return git.get_remote_branch_head(url, branch)
+
+    def set_base_ref(self, ref: str) -> None:
+        """Point the base merge at ``ref``, on the remote it already uses."""
+        base_merge = self.base_merge()
+        if not base_merge:
+            raise ValueError(f"No base merge found in {self.abs_merges_path}")
+        remote, _ref = base_merge
+        config = self.merges_config()
+        config["merges"][0] = f"{remote} {ref}"
+        self.update_merges_config(config)
 
     def add_pending_pull_request(self, upstream, pull_id, patch=False):
         """Add a pending pull request"""

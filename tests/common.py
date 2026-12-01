@@ -287,6 +287,21 @@ PENDING_MERGE_FILE_TMPL = """
   - {org_name} refs/pull/759/head
 """
 
+#: The commit :data:`PINNED_MERGE_FILE_TMPL` pins its base merge to.
+PINNED_SHA = "4f3a9c1d2e"
+#: A pending-merges file whose base merge is pinned to :data:`PINNED_SHA`.
+PINNED_MERGE_FILE_TMPL = """
+../{ext_src_rel_path}/{repo_name}:
+  remotes:
+    camptocamp: git@github.com:camptocamp/{repo_name}.git
+    {org_name}: git@github.com:{org_name}/{repo_name}.git
+  target: camptocamp merge-branch-{pid}-master
+  merges:
+  # pinned: do not move it without testing the migration
+  - {org_name} 4f3a9c1d2e
+  - {org_name} refs/pull/774/head
+"""
+
 
 def mock_pending_merge_repo_paths(
     repo_name, org_name="OCA", src=True, pending=True, tmpl=PENDING_MERGE_FILE_TMPL
