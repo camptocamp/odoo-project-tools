@@ -149,7 +149,13 @@ class Repo:
 
     @staticmethod
     def _safe_repo_name(name_or_path):
-        return Path(name_or_path).name
+        name = Path(name_or_path).name
+        # GitHub repo names are case-insensitive (eg. ``OCA/OCB``): spell the
+        # ones holding Odoo's sources (and the v1 ``src`` submodule) in
+        # lowercase, as every check against them expects
+        if name.lower() in ("odoo", "ocb", "src", "enterprise"):
+            return name.lower()
+        return name
 
     def make_repo_path(self, name_or_path):
         """Return a submodule path by a submodule name."""
@@ -159,22 +165,31 @@ class Repo:
         # TODO: proj_tmpl_ver=2 is deprecated
         elif self.template_version == 2 and submodule_name in ("odoo", "enterprise"):
             return self.odoo_src_rel_path / submodule_name
-        return self.ext_src_rel_path / submodule_name
+        return self._find_submodule_path(submodule_name) or (
+            self.ext_src_rel_path / submodule_name
+        )
 
-    def make_repo_merges_path(self, name_or_path, relative=False):
-        """Return a pending-merges file for a given repo.
+    def _find_submodule_path(self, submodule_name):
+        """Return the path of the external submodule named ``submodule_name``.
 
-        :param name_or_path: either a full path or a bare repo name,
-        as it is known at Github
+        GitHub repo names are case-insensitive, but the submodule directory is
+        spelled one way (eg. ``OCA/Server-Tools`` lives in ``server-tools``):
+        ``.gitmodules`` tells which.
         """
-        repo_name = self._safe_repo_name(name_or_path)
-        # TODO: proj_tmpl_ver=2 is deprecated (v1 has special handling below)
-        if self.template_version == 1 and repo_name.lower() in ("odoo", "ocb"):
-            repo_name = "src"
+        for path in git.iter_gitmodules_paths():
+            if (
+                path.parent == self.ext_src_rel_path
+                and path.name.lower() == submodule_name.lower()
+            ):
+                return path
+        return None
+
+    def make_repo_merges_path(self, path, relative=False):
+        """Return the pending-merges file of the submodule at ``path``."""
         base_path = self.pending_merge_abs_path
         if relative:
             base_path = self.pending_merge_rel_path
-        return (base_path / repo_name).with_suffix(".yml")
+        return (base_path / Path(path).name).with_suffix(".yml")
 
     @classmethod
     def repositories_from_pending_folder(cls, path=None, path_check=True):
@@ -251,7 +266,7 @@ class Repo:
         # TODO: proj_tmpl_ver=2 is deprecated (v1 has OCA/OCB handling below)
         if (
             self.template_version == 1
-            and upstream.lower() == "odoo"
+            and upstream == "odoo"
             and self.path == self.odoo_src_rel_path
         ):
             oca_ocb_remote = not ui.ask_confirmation(
@@ -283,10 +298,10 @@ class Repo:
                 base_merge = "{} {}".format("oca", odoo_version)
         # TODO: proj_tmpl_ver=2 is deprecated
         elif self.template_version == 2:
-            if self.name.lower() in ("odoo", "enterprise"):
+            if self.name in ("odoo", "enterprise"):
                 odoo_hash, enterprise_hash = get_docker_image_commit_hashes()
                 hashes = {"odoo": odoo_hash, "enterprise": enterprise_hash}
-                base_merge = f"{upstream} {hashes[self.name.lower()]}"
+                base_merge = f"{upstream} {hashes[self.name]}"
 
         config.insert(2, "merges", CommentedSeq([base_merge]))
         self.update_merges_config(config)
@@ -297,7 +312,7 @@ class Repo:
         # TODO: proj_tmpl_ver=2 is deprecated (this method is v2-only)
         if self.template_version == 1:
             return
-        if self.name.lower() not in ("odoo", "enterprise"):
+        if self.name not in ("odoo", "enterprise"):
             return
         if not self.has_pending_merges():
             return
@@ -309,18 +324,18 @@ class Repo:
         base_merge = config["merges"][0]
         upstream, ref = base_merge.split()
         # Check if the base merge is up-to-date
-        if upstream == "odoo" and ref == hashes[self.name.lower()]:
+        if upstream == "odoo" and ref == hashes[self.name]:
             return
         # Ask confirmation is required
         if not skip_questions and not ui.ask_confirmation(
             f"The base merge for {self.name} ({base_merge}) is not up-to-date.\n"
-            f"The base image current hash is {hashes[self.name.lower()]}.\n"
+            f"The base image current hash is {hashes[self.name]}.\n"
             f"Do you want to update it?",
             default=True,
         ):
             return
         # Update it
-        config["merges"][0] = f"{upstream} {hashes[self.name.lower()]}"
+        config["merges"][0] = f"{upstream} {hashes[self.name]}"
         self.update_merges_config(config)
 
     def _default_add_pull_request_as_patch(self):
@@ -330,12 +345,12 @@ class Repo:
         not based on the pinned Odoo commit: merging that branch would bring in
         unrelated history and conflicts, applying its commits does not.
         """
-        return self.path == self.odoo_src_rel_path
+        return self.path == self.odoo_src_rel_path and self.name == "odoo"
 
     def add_pending_pull_request(self, upstream, pull_id, patch=False):
         """Add a pending pull request"""
         # TODO: proj_tmpl_ver=2 is deprecated
-        if self.template_version == 2 and self.name.lower() in ("odoo", "enterprise"):
+        if self.template_version == 2 and self.name in ("odoo", "enterprise"):
             ui.exit_msg(
                 "Sorry, adding a pending Pull Request to Odoo repositories is not "
                 "supported. Please add a pending commit instead."
@@ -438,7 +453,7 @@ class Repo:
                 f'git am "$(git format-patch -1 {commit_sha} -o ../patches)"',
             ]
         # TODO: proj_tmpl_ver=2 is deprecated
-        if self.name.lower() in ("odoo", "enterprise"):
+        if self.name in ("odoo", "enterprise"):
             # For Odoo repositories, we store the patch in a subdirectory
             # This patch will be applied when the image is built.
             patch_dir = f"../../patches/{self.name}"

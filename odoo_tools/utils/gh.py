@@ -104,10 +104,12 @@ def parse_github_url(entity_spec):
             )
             raise ValueError(msg) from None
 
-    # force uppercase in OCA upstream name:
-    # otherwise `oca` and `OCA` are treated as different namespaces
+    # GitHub owners are case-insensitive, but pending-merges files and the
+    # checks on them use one spelling: ``OCA`` and ``odoo``
     if upstream.lower() == "oca":
         upstream = "OCA"
+    elif upstream.lower() == "odoo":
+        upstream = "odoo"
 
     # A ``.patch`` pull request URL points to the same PR, applied as a patch
     is_patch = entity_type == "pull" and entity_id.endswith(".patch")

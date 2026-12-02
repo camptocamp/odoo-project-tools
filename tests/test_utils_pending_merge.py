@@ -21,6 +21,7 @@ from odoo_tools.utils import pending_merge as pm_utils
 from odoo_tools.utils.config import config
 
 from .common import (
+    GITMODULES,
     MockSubprocessRun,
     assert_no_chdir,
     mock_pending_merge_repo_paths,
@@ -55,6 +56,78 @@ def test_repo_base(project):
     }
     for k, v in expected.items():
         assert getattr(repo, k) == v, f"{k} does not match"
+
+
+@pytest.mark.parametrize("name", ["odoo", "Odoo", "ocb", "OCB", "src"])
+def test_repo_odoo_src_path_ignores_case(project, name):
+    repo = Repo(name, path_check=False)
+    assert repo.path == config.odoo_src_rel_path
+    assert repo.merges_path == Path(config.pending_merge_rel_path) / "src.yml"
+
+
+# TODO: proj_tmpl_ver=2 is deprecated
+@pytest.mark.project_setup(proj_tmpl_ver=2)
+@pytest.mark.parametrize("name", ["odoo", "Odoo", "enterprise", "Enterprise"])
+def test_repo_odoo_src_path_ignores_case_v2(project, name):
+    repo = Repo(name, path_check=False)
+    assert repo.path == Path(config.odoo_src_rel_path) / name.lower()
+    assert repo.merges_path == (
+        Path(config.pending_merge_rel_path) / f"{name.lower()}.yml"
+    )
+
+
+@pytest.mark.project_setup(extra_files=GITMODULES)
+@pytest.mark.parametrize("name", ["account-closing", "Account-Closing"])
+def test_repo_external_src_path_follows_gitmodules(project, name):
+    repo = Repo(name, path_check=False)
+    assert repo.path == config.ext_src_rel_path / "account-closing"
+    assert repo.merges_path == (
+        Path(config.pending_merge_rel_path) / "account-closing.yml"
+    )
+
+
+@pytest.mark.project_setup(
+    extra_files={
+        ".gitmodules": dedent(
+            """\
+            [submodule "odoo/external-src/Enterprise"]
+            \tpath = odoo/external-src/Enterprise
+            \turl = git@github.com:odoo/enterprise.git
+            """
+        )
+    }
+)
+def test_repo_external_src_merges_path_keeps_directory_case(project):
+    """On v1, enterprise is an external submodule: its merges file is named
+    after its directory, whatever the case of the repo name."""
+    repo = Repo("enterprise", path_check=False)
+    assert repo.path == config.ext_src_rel_path / "Enterprise"
+    assert repo.merges_path == Path(config.pending_merge_rel_path) / "Enterprise.yml"
+
+
+@pytest.mark.project_setup(
+    extra_files={
+        ".gitmodules": dedent(
+            """\
+            [submodule "odoo/external-src/Undeclared"]
+            \turl = git@github.com:camptocamp/undeclared.git
+            [submodule "odoo/external-src/server-tools"]
+            \tpath = odoo/external-src/server-tools
+            \turl = git@github.com:OCA/server-tools.git
+            """
+        )
+    }
+)
+def test_repo_external_src_path_skips_submodules_without_path(project):
+    """A ``.gitmodules`` section with only a ``url`` doesn't break the lookup."""
+    repo = Repo("Server-Tools", path_check=False)
+    assert repo.path == config.ext_src_rel_path / "server-tools"
+
+
+@pytest.mark.project_setup(extra_files=GITMODULES)
+def test_repo_external_src_path_not_in_gitmodules(project):
+    repo = Repo("Server-Tools", path_check=False)
+    assert repo.path == config.ext_src_rel_path / "Server-Tools"
 
 
 def test_repo_check_path(project):
@@ -1200,6 +1273,35 @@ def test_add_pending_odoo_pull_request_defaults_to_patch(
     conf = repo.merges_config()
     assert list(conf["merges"]) == expected_merges
     assert list(conf.get("shell_command_after") or []) == expected_patches
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.project_setup(proj_tmpl_ver=1)
+def test_add_pending_ocb_pull_request():
+    """An OCA/OCB pull request lands in Odoo's sources (``src``), and is merged."""
+    with responses.RequestsMock() as rsps:
+        rsps.add(
+            responses.GET,
+            "https://api.github.com/repos/OCA/ocb/pulls/100",
+            json={"base": {"ref": "14.0"}},
+            status=200,
+        )
+        repo = pm_utils.add_pending(
+            "https://github.com/OCA/OCB/pull/100", aggregate=False
+        )
+    assert repo.path == config.odoo_src_rel_path
+    assert repo.abs_merges_path.read_text() == dedent(
+        """\
+        ../odoo/src:
+          remotes:
+            camptocamp: git@github.com:camptocamp/ocb.git
+            OCA: git@github.com:OCA/ocb.git
+          target: camptocamp merge-branch-1234-master
+          merges:
+          - OCA 14.0
+          - OCA refs/pull/100/head
+        """
+    )
 
 
 def test_cli_add_multiple_urls(project):
