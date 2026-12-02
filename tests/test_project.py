@@ -139,6 +139,32 @@ def test_init_history_file_unreleased_section_until_eof(project):
 
 @pytest.mark.project_setup(
     proj_tmpl_ver=1,
+    extra_files={
+        "HISTORY.rst": (
+            "Release History\n"
+            "---------------\n\n"
+            "latest (unreleased)\n"
+            "+++++++++++++++++++\n\n"
+            "**Features and Improvements**\n\n"
+            "* BS-31: Install ``module_a``\n"
+            "* BS-31: Configure ``module_a``, with a description\n"
+            "  that goes on over two lines\n"
+        )
+    },
+)
+def test_init_history_file_keeps_every_unreleased_item(project):
+    """Two items of the same ticket don't overwrite each other's fragment, and
+    an item's continuation lines are kept."""
+    result = project.invoke(init, catch_exceptions=False)
+    assert result.exit_code == 0
+    assert build_path("changes.d/BS-31.feat").read_text() == "Install ``module_a``\n"
+    assert build_path("changes.d/BS-31.feat.1").read_text() == (
+        "Configure ``module_a``, with a description\nthat goes on over two lines\n"
+    )
+
+
+@pytest.mark.project_setup(
+    proj_tmpl_ver=1,
     extra_files={"HISTORY.rst": get_fixture("fake-converted-history.rst")},
 )
 def test_init_history_file_already_existing_but_already_converted(project):

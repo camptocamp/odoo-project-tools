@@ -106,6 +106,7 @@ def convert_history_to_towncrier(history_path):
         "Build": "build",
     }
     section = None
+    items: list[tuple[str | None, str, list[str]]] = []
     for line in content_lines[start + 2 : end + 1]:
         # Identify current section header
         if match := re.match(r"\*\*(.*?)\*\*", line.strip()):
@@ -116,13 +117,27 @@ def convert_history_to_towncrier(history_path):
             line.strip(),
         ):
             fragment_type = section_map.get(section or "", "misc")
-            # "+" makes it an orphan fragment: towncrier doesn't print its name
-            fragment_name = match.group("name") or f"+{str(uuid.uuid4()).split('-')[0]}"
-            fragment_description = match.group("description") or ""
-            fragment_path = build_path(f"./changes.d/{fragment_name}.{fragment_type}")
-            fragment_path.parent.mkdir(parents=True, exist_ok=True)
-            fragment_path.write_text(fragment_description + "\n")
-            ui.echo(f"- Created fragment: {fragment_name}.{fragment_type}")
+            items.append(
+                (match.group("name"), fragment_type, [match.group("description")])
+            )
+        # An indented line continues the item above it (towncrier indents it
+        # back under the item's bullet)
+        elif items and line[:1].isspace() and line.strip():
+            items[-1][2].append(line.strip())
+    for name, fragment_type, description_lines in items:
+        # "+" makes it an orphan fragment: towncrier doesn't print its name
+        fragment_name = name or f"+{str(uuid.uuid4()).split('-')[0]}"
+        fragment_path = build_path(f"./changes.d/{fragment_name}.{fragment_type}")
+        # Another item of the same ticket gets a counter, as towncrier names it
+        counter = 0
+        while fragment_path.exists():
+            counter += 1
+            fragment_path = build_path(
+                f"./changes.d/{fragment_name}.{fragment_type}.{counter}"
+            )
+        fragment_path.parent.mkdir(parents=True, exist_ok=True)
+        fragment_path.write_text("\n".join(description_lines) + "\n")
+        ui.echo(f"- Created fragment: {fragment_path.name}")
 
     # Remove the section and replace with the new lines
     template_content = get_template_path("HISTORY.tmpl.rst").read_text()
