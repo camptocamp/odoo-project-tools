@@ -21,6 +21,12 @@ from ..utils.os_exec import run
 from ..utils.path import build_path
 from ..utils.pending_merge import Repo, make_merge_branch_name
 from ..utils.proj import get_current_version, get_project_bundle_addon_name
+from .project import (
+    TOWNCRIER_MARKER,
+    can_convert_history_to_towncrier,
+    is_towncrier_set_up,
+    setup_towncrier,
+)
 
 console = Console()
 
@@ -41,20 +47,30 @@ def _resolve_version_target(
     raise ValueError("At least one of ``rel_type`` or ``new_version`` is required")
 
 
-def get_new_release_notes(repo, history_path):
-    """Return the release notes towncrier just added to HISTORY.rst.
+def get_new_release_notes(history_before, history_after):
+    """Return the release notes just added to HISTORY.rst.
 
-    Reads the diff of HISTORY.rst against HEAD (towncrier only inserts lines)
-    and drops the title (the ``<version> (<date>)`` line and its underline).
+    Takes the block of lines added between both contents of HISTORY.rst
+    (towncrier only inserts one) and drops the title (the ``<version> (<date>)`` line and its
+    underline).
     """
-    diff = repo.git.diff("HEAD", "--", history_path.as_posix())
-    added = []
-    in_hunk = False
-    for line in diff.splitlines():
-        if line.startswith("@@"):
-            in_hunk = True
-        elif in_hunk and line.startswith("+"):
-            added.append(line[1:])
+    lines_before = history_before.splitlines()
+    lines_after = history_after.splitlines()
+    # The notes are a single block: what's left once the common head and tail
+    # are trimmed
+    head = 0
+    while (
+        head < min(len(lines_before), len(lines_after))
+        and lines_before[head] == lines_after[head]
+    ):
+        head += 1
+    tail = 0
+    while (
+        tail < min(len(lines_before), len(lines_after)) - head
+        and lines_before[-1 - tail] == lines_after[-1 - tail]
+    ):
+        tail += 1
+    added = lines_after[head : len(lines_after) - tail]
     # Drop blank seam lines, then the title line and its underline
     while added and not added[0].strip():
         added.pop(0)
@@ -135,19 +151,47 @@ def _warn_deprecated_bumpversion_cfg():
         )
 
 
-def _do_bump(rel_type=None, new_version=None):
+def _resolve_towncrier(use_towncrier=None):
+    """Decide whether this release builds its notes with towncrier.
+
+    A project without towncrier is offered to set it up, unless
+    ``use_towncrier`` already answers.
+    """
+    if use_towncrier is None and not is_towncrier_set_up():
+        use_towncrier = ui.ask_confirmation(
+            "This project doesn't use towncrier for its release notes yet. "
+            "Set it up now?",
+            default=True,
+        )
+    return use_towncrier is not False
+
+
+def _do_bump(rel_type=None, new_version=None, use_towncrier=True):
     """Run the file-modifying release steps.
 
-    Bumps the version, regenerates the changelog (towncrier) and updates the
-    marabunta migration file. Does not touch git: staging, commit, tag and push
-    are left to the caller. Returns the new version and the list of files the
-    release process modified.
+    Bumps the version, regenerates the changelog (towncrier, unless
+    ``use_towncrier`` is false; set up first if the project doesn't use it yet)
+    and updates the marabunta migration file. Does not touch git: staging,
+    commit, tag and push are left to the caller. Returns the new version, the
+    list of files the release process modified and the content of HISTORY.rst
+    before the release notes were added to it.
     """
     # Obtain the list of files where a version is written
     files = get_bumpversion_files()
     if not files:
         raise click.ClickException(
             "No files to bump. Configure a VERSION file or create a bundle addon."
+        )
+    history_path = build_path("HISTORY.rst")
+    set_up_towncrier = use_towncrier and not is_towncrier_set_up()
+    # Checked before any file is modified: without the marker the conversion
+    # adds, towncrier writes the notes above the title of HISTORY.rst
+    if set_up_towncrier and not can_convert_history_to_towncrier(history_path):
+        raise click.ClickException(
+            "HISTORY.rst has neither a 'latest (unreleased)' section nor the "
+            f"'{TOWNCRIER_MARKER}' marker, so towncrier can't be set up on it. "
+            "Add the marker where the release notes go, or release with "
+            "--no-towncrier."
         )
     modified = []
     # Run bumpversion
@@ -158,18 +202,20 @@ def _do_bump(rel_type=None, new_version=None):
     run(cmd, check=True, verbose=True)
     modified.extend(files)
     new_version = get_current_version()
+    # Only now: bump-my-version refuses to run on a dirty tree, and the setup
+    # rewrites HISTORY.rst
+    if set_up_towncrier:
+        ui.echo("Setting up towncrier..")
+        modified.extend(path.as_posix() for path in setup_towncrier(backup=False))
+    history_before = history_path.read_text() if history_path.is_file() else ""
     # Run towncrier. It rewrites HISTORY.rst and consumes the fragments in changes.d
-    run(make_towncrier_cmd(new_version), check=True, verbose=True)
-    modified.extend(
-        [
-            build_path("HISTORY.rst").as_posix(),
-            build_path("changes.d").as_posix(),
-        ]
-    )
+    if use_towncrier:
+        run(make_towncrier_cmd(new_version), check=True, verbose=True)
+        modified.extend([history_path.as_posix(), build_path("changes.d").as_posix()])
     if config.marabunta_mig_file_rel_path:
         update_marabunta_file(new_version)
         modified.append(build_path(config.marabunta_mig_file_rel_path).as_posix())
-    return new_version, modified
+    return new_version, modified, history_before
 
 
 def _push_task(repo, branch_name, progress):
@@ -212,6 +258,43 @@ def _push_aggregated_branches(
     )
 
 
+def _commit_release(repo, version, use_towncrier):
+    """Commit the staged release files as the release commit."""
+    history_path = build_path("HISTORY.rst")
+    if not use_towncrier and history_path.is_file():
+        # Release notes written by hand meanwhile belong to the release commit
+        repo.index.add([history_path.as_posix()])
+    # Everything modified by the release process must be staged at this point
+    if repo.is_dirty(index=False, untracked_files=False):
+        raise click.ClickException(
+            "Unexpected changes left in the working tree after staging the "
+            "release files; aborting."
+        )
+    repo.index.commit(f"Release {version}")
+    click.echo(f'{ui.ok_mark()} Committed "Release {version}"')
+
+
+def _print_next_steps(version, done_commit, done_tag, use_towncrier):
+    """Print the commands that finish the release the tool did not do itself."""
+    steps = []
+    if not done_commit:
+        if not use_towncrier:
+            steps.append(
+                "git add HISTORY.rst  # once the release notes are added to it by hand"
+            )
+        steps.append(f'git commit -m "Release {version}"')
+    if not done_tag:
+        steps.append(
+            f"git tag -a {version}  "
+            "# add -s to sign; use the HISTORY.rst notes as the message"
+        )
+    # bump never pushes the commit/tag itself
+    steps.append(f"git push --tags && git push origin {get_current_branch() or ''}")
+    click.echo("Please continue the release by running:")
+    for step in steps:
+        click.echo(f"\t{step}")
+
+
 @click.group()
 @global_command_decorators
 def cli():
@@ -243,6 +326,13 @@ def cli():
     default=None,
     help="Push the aggregated (pending-merge) branches to upstream.",
 )
+@click.option(
+    "--towncrier/--no-towncrier",
+    "use_towncrier",
+    default=None,
+    help="Build the release notes with towncrier. On a project that doesn't use "
+    "towncrier yet, --towncrier sets it up first. Asked when not given.",
+)
 @jobs_option
 def bump(
     rel_type=None,
@@ -250,6 +340,7 @@ def bump(
     do_commit=None,
     do_tag=None,
     push_aggregated_branches=None,
+    use_towncrier=None,
     jobs=DEFAULT_MAX_WORKERS,
 ):
     """Prepare a new release"""
@@ -272,12 +363,19 @@ def bump(
             "There are uncommitted changes in the working tree. "
             "Commit or stash them before running `bump`."
         )
+    # Settle the release notes before touching any file
+    use_towncrier = _resolve_towncrier(use_towncrier)
     # Run the file-modifying release steps (version, changelog, marabunta)
-    new_version, modified_files = _do_bump(rel_type=rel_type, new_version=new_version)
+    new_version, modified_files, history_before = _do_bump(
+        rel_type=rel_type, new_version=new_version, use_towncrier=use_towncrier
+    )
     # Stage everything the release process touched
     repo.index.add(modified_files)
-    # Obtain the release notes from the HISTORY.rst diff
-    release_notes = get_new_release_notes(repo, build_path("HISTORY.rst"))
+    if not use_towncrier:
+        ui.warn(
+            "towncrier is not used: HISTORY.rst was not updated. "
+            "Add the release notes to it by hand."
+        )
     # Push the aggregated (pending-merge) branches to upstream
     if push_aggregated_branches is None:
         push_aggregated_branches = ui.ask_confirmation(
@@ -289,14 +387,16 @@ def bump(
     if do_commit is None:
         do_commit = ui.ask_confirmation("Create the release commit?", default=True)
     if do_commit:
-        # Everything modified by the release process must be staged at this point
-        if repo.is_dirty(index=False, untracked_files=False):
-            raise click.ClickException(
-                "Unexpected changes left in the working tree after staging the "
-                "release files; aborting."
+        _commit_release(repo, new_version, use_towncrier)
+        # The notes towncrier added, or those written by hand meanwhile
+        history_path = build_path("HISTORY.rst")
+        history_after = history_path.read_text() if history_path.is_file() else ""
+        release_notes = get_new_release_notes(history_before, history_after)
+        if not use_towncrier and not release_notes:
+            ui.warn(
+                "The release commit doesn't update HISTORY.rst: "
+                "its release notes are still to be written by hand."
             )
-        repo.index.commit(f"Release {new_version}")
-        click.echo(f'{ui.ok_mark()} Committed "Release {new_version}"')
         # Resolve the tag decision
         if do_tag is None:
             do_tag = ui.ask_confirmation("Create the release tag?", default=True)
@@ -311,25 +411,13 @@ def bump(
             if recreate:
                 repo.create_tag(
                     new_version,
-                    message=release_notes,
+                    # An annotated tag needs a message, even without notes
+                    message=release_notes or f"Release {new_version}",
                     sign=tag_signing_enabled(repo),
                     force=True,
                 )
                 click.echo(f'{ui.ok_mark()} Created tag "{new_version}"')
-    # Print manual instructions for pending steps
-    steps = []
-    if not do_commit:
-        steps.append(f'git commit -m "Release {new_version}"')
-    if not do_tag:
-        steps.append(
-            f"git tag -a {new_version}  "
-            "# add -s to sign; use the HISTORY.rst notes as the message"
-        )
-    # bump never pushes the commit/tag itself
-    steps.append(f"git push --tags && git push origin {get_current_branch() or ''}")
-    click.echo("Please continue the release by running:")
-    for step in steps:
-        click.echo(f"\t{step}")
+    _print_next_steps(new_version, do_commit, do_tag, use_towncrier)
 
 
 if __name__ == "__main__":
