@@ -17,7 +17,11 @@ from odoo_tools.utils.config import config
 from odoo_tools.utils.git import tag_signing_enabled
 from odoo_tools.utils.pending_merge import Repo
 
-from .common import compare_line_by_line, mock_pending_merge_repo_paths
+from .common import (
+    compare_line_by_line,
+    get_fixture,
+    mock_pending_merge_repo_paths,
+)
 
 
 def git_commit_all(message="commit"):
@@ -292,11 +296,7 @@ def test_bump_push_repo_with_pending_merge(project):
     assert "✔ odoo/external-src/edi-framework pushed" in result.output
 
 
-def test_get_new_release_notes(tmp_path):
-    repo = git.Repo.init(tmp_path)
-    with repo.config_writer() as cfg:
-        cfg.set_value("user", "email", "test@test.com")
-        cfg.set_value("user", "name", "Test")
+def test_get_new_release_notes():
     head = (
         ".. :changelog:\n"
         ".. DO NOT EDIT. File is generated from fragments.\n\n"
@@ -305,10 +305,6 @@ def test_get_new_release_notes(tmp_path):
         ".. towncrier release notes start\n\n"
     )
     old = "14.0.0.1.0 (2011-10-09)\n+++++++++++++++++++++++\n\n* Blah\n"
-    history = tmp_path / "HISTORY.rst"
-    history.write_text(head + old)
-    repo.git.add("-A")
-    repo.git.commit("--message", "init")
     # towncrier inserts the new release block right after the marker
     new_block = (
         "14.0.0.2.0 (2026-06-29)\n"
@@ -318,14 +314,13 @@ def test_get_new_release_notes(tmp_path):
         "**Bugfixes**\n\n"
         "* 1234: Fixed a thing!\n\n\n"
     )
-    history.write_text(head + new_block + old)
     expected = (
         "**Features and Improvements**\n\n"
         "* 2345: Added a thing!\n\n"
         "**Bugfixes**\n\n"
         "* 1234: Fixed a thing!"
     )
-    assert release.get_new_release_notes(repo, history) == expected
+    assert release.get_new_release_notes(head + old, head + new_block + old) == expected
 
 
 def test_tag_signing_enabled(tmp_path):
@@ -650,3 +645,203 @@ def test_make_bumpversion_cmd_supports_rel_type_and_explicit_version():
         ValueError, match="At least one of ``rel_type`` or ``new_version`` is required"
     ):
         make_cmd()
+
+
+@pytest.mark.project_setup(
+    proj_version="14.0.0.1.0",
+    mock_marabunta_file=True,
+    git_init=True,
+    extra_files={"HISTORY.rst": get_fixture("fake-deprecated-history.rst")},
+)
+def test_bump_sets_up_towncrier(project):
+    """A project without towncrier is offered to set it up, and the release
+    commit carries that setup along with the release."""
+    # set up towncrier? yes / push? no
+    result = project.invoke(
+        release.bump,
+        ["minor", "--commit", "--tag"],
+        catch_exceptions=False,
+        input="y\nn\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert "Set it up now?" in result.output
+    assert "Running: towncrier build --yes --version=14.0.0.2.0" in result.output
+    repo = git.Repo(".")
+    assert repo.head.commit.message.strip() == "Release 14.0.0.2.0"
+    tracked = set(repo.git.ls_files().splitlines())
+    assert {"towncrier.toml", ".towncrier-template.rst", "changes.d/.gitkeep"} <= (
+        tracked
+    )
+    # towncrier's defaults never kicked in
+    assert not Path("NEWS.rst").exists()
+    # The unreleased entries of the old HISTORY.rst became this release's notes
+    history = Path("HISTORY.rst").read_text()
+    assert "latest (unreleased)" not in history
+    assert "14.0.0.2.0 (" in history
+    tag_object = repo.tags["14.0.0.2.0"].tag
+    assert tag_object is not None
+    assert "* BS-31: Install the ``module_a`` and ``module_b`` modules" in (
+        tag_object.message
+    )
+    # Nothing left behind: the fragments were consumed, the setup committed
+    assert list(Path("changes.d").iterdir()) == [Path("changes.d/.gitkeep")]
+    assert not repo.is_dirty(untracked_files=True)
+
+
+@pytest.mark.project_setup(
+    proj_version="14.0.0.1.0",
+    mock_marabunta_file=True,
+    git_init=True,
+    extra_files={"HISTORY.rst": get_fixture("fake-deprecated-history.rst")},
+)
+def test_bump_sets_up_towncrier_on_flag(project):
+    result = project.invoke(
+        release.bump,
+        ["minor", "--towncrier", "--no-commit", "--no-tag"],
+        catch_exceptions=False,
+        input="n\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert "Set it up now?" not in result.output
+    assert Path("towncrier.toml").is_file()
+    assert "Running: towncrier build --yes --version=14.0.0.2.0" in result.output
+    # The setup is staged with the rest of the release, ready to be committed
+    staged = git.Repo(".").git.diff("--cached", "--name-only").splitlines()
+    assert {"towncrier.toml", "HISTORY.rst", "odoo/VERSION"} <= set(staged)
+
+
+@pytest.mark.project_setup(
+    proj_version="14.0.0.1.0",
+    mock_marabunta_file=True,
+    git_init=True,
+    extra_files={"HISTORY.rst": get_fixture("fake-deprecated-history.rst")},
+)
+def test_bump_without_towncrier(project):
+    """Declining towncrier releases without it: HISTORY.rst is left for the
+    release manager to edit, and nothing of towncrier's ends up in the tree."""
+    history_before = Path("HISTORY.rst").read_text()
+    # set up towncrier? no / push? no
+    result = project.invoke(
+        release.bump,
+        ["minor", "--commit", "--tag"],
+        catch_exceptions=False,
+        input="n\nn\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert "Set it up now?" in result.output
+    assert "towncrier build" not in result.output
+    assert "HISTORY.rst was not updated" in result.output
+    assert not Path("towncrier.toml").exists()
+    assert not Path("changes.d").exists()
+    assert not Path("NEWS.rst").exists()
+    assert Path("HISTORY.rst").read_text() == history_before
+    repo = git.Repo(".")
+    assert repo.head.commit.message.strip() == "Release 14.0.0.2.0"
+    assert set(repo.head.commit.stats.files) == {
+        "odoo/VERSION",
+        "odoo/migration.yml",
+    }
+    # Without release notes, the tag still gets a message
+    tag_object = repo.tags["14.0.0.2.0"].tag
+    assert tag_object is not None
+    assert tag_object.message == "Release 14.0.0.2.0"
+    assert "The release commit doesn't update HISTORY.rst" in result.output
+    assert not repo.is_dirty(untracked_files=True)
+
+
+@pytest.mark.project_setup(
+    proj_version="14.0.0.1.0", mock_marabunta_file=True, git_init=True
+)
+def test_bump_without_towncrier_no_commit(project):
+    result = project.invoke(
+        release.bump,
+        ["minor", "--no-towncrier", "--no-commit", "--no-tag"],
+        catch_exceptions=False,
+        input="n\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert "Set it up now?" not in result.output
+    assert "towncrier build" not in result.output
+    # The manual steps start with the release notes
+    steps = result.output.split("Please continue the release by running:")[1]
+    assert steps.strip().startswith("git add HISTORY.rst")
+    assert 'git commit -m "Release 14.0.0.2.0"' in steps
+
+
+@pytest.mark.project_setup(
+    proj_version="14.0.0.1.0",
+    mock_marabunta_file=True,
+    git_init=True,
+    extra_files={"HISTORY.rst": "Release History\n---------------\n"},
+)
+def test_bump_without_towncrier_commits_hand_written_notes(project):
+    """Release notes written in HISTORY.rst while bump waits for the commit
+    decision are part of the release commit."""
+
+    def write_notes_and_commit(message, default=False):
+        if message == "Create the release commit?":
+            Path("HISTORY.rst").write_text(
+                "Release History\n---------------\n\n"
+                "14.0.0.2.0 (2026-12-02)\n+++++++++++++++++++++++\n\n* A thing\n"
+            )
+            return True
+        return False
+
+    with mock.patch.object(
+        release.ui, "ask_confirmation", side_effect=write_notes_and_commit
+    ):
+        result = project.invoke(
+            release.bump,
+            ["minor", "--no-towncrier", "--tag"],
+            catch_exceptions=False,
+        )
+    assert result.exit_code == 0, result.output
+    repo = git.Repo(".")
+    assert repo.head.commit.message.strip() == "Release 14.0.0.2.0"
+    assert "HISTORY.rst" in repo.head.commit.stats.files
+    # The hand-written notes are the tag message
+    tag_object = repo.tags["14.0.0.2.0"].tag
+    assert tag_object is not None
+    assert tag_object.message == "* A thing"
+    assert "The release commit doesn't update HISTORY.rst" not in result.output
+    assert not repo.is_dirty()
+
+
+@pytest.mark.project_setup(
+    proj_version="14.0.0.1.0", mock_marabunta_file=True, git_init=True
+)
+def test_bump_no_towncrier_on_a_towncrier_project(project):
+    project.invoke(init, catch_exceptions=False)
+    git_commit_all()
+    Path("changes.d/1234.bug").write_text("Fixed a thing!")
+    result = project.invoke(
+        release.bump,
+        ["minor", "--no-towncrier", "--no-commit", "--no-tag"],
+        catch_exceptions=False,
+        input="n\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert "towncrier build" not in result.output
+    # The fragments are kept for a later release
+    assert Path("changes.d/1234.bug").is_file()
+
+
+@pytest.mark.project_setup(
+    proj_version="14.0.0.1.0",
+    mock_marabunta_file=True,
+    git_init=True,
+    extra_files={
+        "HISTORY.rst": (
+            "Release History\n---------------\n\n"
+            "14.0.0.1.0 (2026-01-01)\n+++++++++++++++++++++++\n\n* A thing\n"
+        )
+    },
+)
+def test_bump_towncrier_setup_refuses_unconvertible_history(project):
+    result = project.invoke(
+        release.bump, ["minor", "--towncrier", "--no-commit", "--no-tag"], input="n\n"
+    )
+    assert result.exit_code != 0
+    assert "towncrier can't be set up" in result.output
+    # Nothing was modified
+    assert not git.Repo(".").is_dirty(untracked_files=True)
