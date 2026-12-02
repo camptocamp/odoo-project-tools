@@ -79,6 +79,10 @@ class TestParseGithubUrl:
         result = gh_utils.parse_github_url("Oca/edi#731")
         assert result["upstream"] == "OCA"
 
+    def test_odoo_mixed_case_is_lowercased(self):
+        result = gh_utils.parse_github_url("Odoo/odoo#731")
+        assert result["upstream"] == "odoo"
+
     def test_non_oca_upstream_preserved(self):
         result = gh_utils.parse_github_url("camptocamp/edi#731")
         assert result["upstream"] == "camptocamp"

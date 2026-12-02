@@ -301,6 +301,19 @@ def _get_gitmodules():
     return build_path(".gitmodules")
 
 
+def iter_gitmodules_paths() -> Iterator[Path]:
+    """Yields the submodule paths declared in `.gitmodules`
+
+    Unlike :func:`iter_gitmodules`, a section without a ``path`` is skipped
+    instead of raising: :func:`submodule_set_url` writes one with only a
+    ``url`` for a submodule that isn't declared yet.
+    """
+    config = GitConfigParser(str(_get_gitmodules()), read_only=True)
+    for section in config.sections():
+        if submodule_path := dict(config.items(section)).get("path"):
+            yield Path(submodule_path)
+
+
 def iter_gitmodules(
     filter_path: str | PathLike | None = None,
 ) -> Iterator[SubmoduleInfo]:
