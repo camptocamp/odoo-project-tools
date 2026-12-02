@@ -26,6 +26,54 @@ from ..utils.proj import (
 )
 
 
+def find_section(content_lines, title) -> tuple[int | None, int | None]:
+    """Finds the section in the content and returns the start and end line numbers"""
+    start = None
+    end = None
+    max_idx = len(content_lines) - 1
+    for i in range(len(content_lines)):
+        # Identify the start of the section
+        if (
+            start is None
+            and content_lines[i].strip() == title
+            and i + 1 < max_idx
+            and content_lines[i + 1].strip() == "+" * len(title)
+        ):
+            start = i
+        # Identify the end of the section
+        elif (
+            start is not None
+            and content_lines[i].strip()
+            and i < max_idx
+            and content_lines[i + 1].strip() == "+" * len(content_lines[i].strip())
+        ):
+            end = i - 1
+            break
+    # Handle case where end is simply the end of the file
+    if start is not None and end is None:
+        end = max_idx
+    return start, end
+
+
+TOWNCRIER_MARKER = ".. towncrier release notes start"
+UNRELEASED_TITLE = "latest (unreleased)"
+
+
+def can_convert_history_to_towncrier(history_path):
+    """Tell whether setting up towncrier leaves ``history_path`` usable by it.
+
+    It must be missing (the template replaces it), converted already, or have
+    the unreleased section that the conversion replaces with the marker.
+    """
+    if not history_path.is_file():
+        return True
+    content_lines = history_path.read_text().splitlines()
+    if TOWNCRIER_MARKER in content_lines:
+        return True
+    start, _end = find_section(content_lines, UNRELEASED_TITLE)
+    return start is not None
+
+
 def convert_history_to_towncrier(history_path):
     """Converts the history file from the deprecated format to the new towncrier format
 
@@ -35,40 +83,12 @@ def convert_history_to_towncrier(history_path):
     content = history_path.read_text()
     content_lines = content.splitlines()
 
-    if ".. towncrier release notes start" in content_lines:  # pragma: no cover
+    if TOWNCRIER_MARKER in content_lines:  # pragma: no cover
         return  # Already converted
 
     ui.echo("Converting history file to towncrier format..")
 
-    def find_section(content_lines, title) -> tuple[int | None, int | None]:
-        """Finds the section in the content and returns the start and end line numbers"""
-        start = None
-        end = None
-        max_idx = len(content_lines) - 1
-        for i in range(len(content_lines)):
-            # Identify the start of the section
-            if (
-                start is None
-                and content_lines[i].strip() == title
-                and i + 1 < max_idx
-                and content_lines[i + 1].strip() == "+" * len(title)
-            ):
-                start = i
-            # Identify the end of the section
-            elif (
-                start is not None
-                and content_lines[i].strip()
-                and i < max_idx
-                and content_lines[i + 1].strip() == "+" * len(content_lines[i].strip())
-            ):
-                end = i - 1
-                break
-        # Handle case where end is simply the end of the file
-        if start is not None and end is None:
-            end = max_idx
-        return start, end
-
-    start, end = find_section(content_lines, "latest (unreleased)")
+    start, end = find_section(content_lines, UNRELEASED_TITLE)
     if start is None or end is None:
         ui.echo(
             "No latest (unreleased) section found in history file. Skipping conversion.\n"
@@ -120,13 +140,9 @@ def convert_history_to_towncrier(history_path):
     history_path.write_text("\n".join(new_content) + "\n")
 
 
-def get_init_template_files(template_version):
-    template_files = [
-        {
-            "source": f".proj.v{template_version}.cfg",
-            "destination": build_path(f"./{PROJ_CFG_FILE}"),
-            "check": lambda source_path, dest_path: not dest_path.exists(),
-        },
+def get_towncrier_template_files():
+    """Return the template files that set up towncrier in a project."""
+    return [
         {
             "source": "towncrier.tmpl.toml",
             "destination": build_path("./towncrier.toml"),
@@ -146,6 +162,16 @@ def get_init_template_files(template_version):
             ),
         },
     ]
+
+
+def get_init_template_files(template_version):
+    template_files = [
+        {
+            "source": f".proj.v{template_version}.cfg",
+            "destination": build_path(f"./{PROJ_CFG_FILE}"),
+            "check": lambda source_path, dest_path: not dest_path.exists(),
+        },
+    ]
     if template_version == "2":
         template_files.append(
             {
@@ -162,10 +188,8 @@ def _backup(dest):
     copy_file(dest, backup_dest)
 
 
-def bootstrap_files(template_version, backup=True, **opts):
-    # Generate specific templated files
-
-    for item in get_init_template_files(template_version):
+def _write_template_files(template_files, template_version=None, backup=True, **opts):
+    for item in template_files:
         source = get_template_path(item["source"])
         dest = item["destination"]
         check = item.get("check", lambda *p: True)
@@ -186,11 +210,49 @@ def bootstrap_files(template_version, backup=True, **opts):
             _backup(dest)
         dest.write_text(content)
 
+
+def is_towncrier_set_up():
+    """Tell whether the project builds its release notes with towncrier.
+
+    Looks for a ``[tool.towncrier]`` table where towncrier itself looks for
+    one: ``towncrier.toml``, then ``pyproject.toml``.
+    """
+    for file_name in ("towncrier.toml", "pyproject.toml"):
+        path = build_path(file_name)
+        if not path.is_file():
+            continue
+        if re.search(r"^\[tool\.towncrier\]", path.read_text(), re.MULTILINE):
+            return True
+    return False
+
+
+def setup_towncrier(backup=True):
+    """Set up towncrier: its configuration, ``HISTORY.rst`` and ``changes.d``.
+
+    An existing ``HISTORY.rst`` is converted: its unreleased entries become
+    fragments in ``changes.d``. Returns the paths this may have created or
+    changed.
+    """
+    template_files = get_towncrier_template_files()
+    _write_template_files(template_files, backup=backup)
     # towncrier stuff TODO: move to odoo-template?
-    path = build_path("./changes.d/.gitkeep")
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
+    fragments_path = build_path("./changes.d")
+    gitkeep_path = fragments_path / ".gitkeep"
+    if not gitkeep_path.exists():
+        fragments_path.mkdir(parents=True, exist_ok=True)
+        gitkeep_path.touch()
+    return [item["destination"] for item in template_files] + [fragments_path]
+
+
+def bootstrap_files(template_version, backup=True, **opts):
+    # Generate specific templated files
+    _write_template_files(
+        get_init_template_files(template_version),
+        template_version=template_version,
+        backup=backup,
+        **opts,
+    )
+    setup_towncrier(backup=backup)
 
 
 @click.group()

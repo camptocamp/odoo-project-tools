@@ -7,7 +7,12 @@ from unittest import mock
 
 import pytest
 
-from odoo_tools.cli.project import checkout_local_odoo, init
+from odoo_tools.cli.project import (
+    can_convert_history_to_towncrier,
+    checkout_local_odoo,
+    init,
+    is_towncrier_set_up,
+)
 from odoo_tools.utils.config import config
 from odoo_tools.utils.misc import get_template_path
 from odoo_tools.utils.path import build_path
@@ -158,6 +163,36 @@ def test_init_version_option_takes_precedence(project):
     assert result.exit_code == 0
     assert "template_version = 2" in Path(".proj.cfg").read_text()
     assert Path("docker-compose.override.yml").exists()
+
+
+@pytest.mark.usefixtures("project")
+def test_is_towncrier_set_up():
+    assert not is_towncrier_set_up()
+    # A pyproject.toml that configures other tools only
+    Path("pyproject.toml").write_text("[tool.ruff]\nline-length = 88\n")
+    assert not is_towncrier_set_up()
+    Path("pyproject.toml").write_text('[tool.towncrier]\ndirectory = "changes.d"\n')
+    assert is_towncrier_set_up()
+    Path("pyproject.toml").unlink()
+    Path("towncrier.toml").write_text(
+        get_template_path("towncrier.tmpl.toml").read_text()
+    )
+    assert is_towncrier_set_up()
+
+
+def test_can_convert_history_to_towncrier(tmp_path):
+    history = tmp_path / "HISTORY.rst"
+    # A missing HISTORY.rst comes from the template
+    assert can_convert_history_to_towncrier(history)
+    history.write_text(get_fixture("fake-deprecated-history.rst"))
+    assert can_convert_history_to_towncrier(history)
+    history.write_text(get_fixture("fake-converted-history.rst"))
+    assert can_convert_history_to_towncrier(history)
+    # Only released sections, or an unreleased title that isn't a section
+    history.write_text("Release History\n---------------\n\n1.0 (2026-01-01)\n++++\n")
+    assert not can_convert_history_to_towncrier(history)
+    history.write_text("Release History\n---------------\n\nlatest (unreleased)\n")
+    assert not can_convert_history_to_towncrier(history)
 
 
 @pytest.mark.usefixtures("project")
