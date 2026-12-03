@@ -533,7 +533,12 @@ def test_the_superproject_commands_do_nothing_for_no_paths(project, helper):
 
 def test_submodule_add_runs_in_project_root(project):
     submodule = git_utils.SubmoduleInfo(
-        SUBMODULE, "git@github.com:OCA/account-closing.git", "16.0", False, False
+        path=SUBMODULE,
+        url="git@github.com:OCA/account-closing.git",
+        branch="16.0",
+        exists=False,
+        cloned=False,
+        name=SUBMODULE,
     )
     with mock.patch("odoo_tools.utils.git.run") as mock_run, assert_no_chdir():
         git_utils.submodule_add(submodule)
@@ -580,11 +585,12 @@ def test_submodule_update_runs_in_project_root(project):
 def _submodules(count):
     return [
         git_utils.SubmoduleInfo(
-            f"odoo/external-src/repo{i}",
-            f"git@github.com:OCA/repo{i}.git",
-            "16.0",
-            False,
-            False,
+            path=f"odoo/external-src/repo{i}",
+            url=f"git@github.com:OCA/repo{i}.git",
+            branch="16.0",
+            exists=False,
+            cloned=False,
+            name=f"odoo/external-src/repo{i}",
         )
         for i in range(count)
     ]
@@ -696,6 +702,219 @@ def test_a_cache_that_is_already_there_is_not_prefetched(project, tmp_path):
         git_utils.submodule_update(SUBMODULE)
     assert not any(
         "autoshare-prefetch" in call.args[0] for call in mock_run.call_args_list
+    )
+
+
+def _upstream_commit(path):
+    """A repository with one commit on ``main``, and that commit's sha."""
+    repo = init_test_repo(path, initial_branch="main")
+    repo.git.commit("--allow-empty", "-m", "base")
+    return repo.head.commit.hexsha
+
+
+def _register_submodule(url, sha, path="sub"):
+    """Record ``sha`` for a submodule, as a fresh checkout of the project has
+    it: registered, not cloned."""
+    root = Path(root_path())
+    (root / ".gitmodules").write_text(
+        f'[submodule "{path}"]\n\tpath = {path}\n\turl = {url}\n\tbranch = 16.0\n'
+    )
+    project_repo = git.Repo(root)
+    project_repo.git.update_index("--add", "--cacheinfo", f"160000,{sha},{path}")
+    project_repo.git.add(".gitmodules")
+    project_repo.git.submodule("init")
+
+
+def _own_objects(repo):
+    """How many objects the repository holds itself, alternates aside."""
+    stats = dict(line.split(": ") for line in repo.git.count_objects("-v").splitlines())
+    return int(stats["count"]) + int(stats["in-pack"])
+
+
+@pytest.mark.project_setup(
+    git_init=True,
+    manifest=dict(odoo_version="18.0", project_id="1289"),
+    proj_version="18.0.1.0.0",
+)
+def test_a_commit_in_the_cache_is_cloned_from_it_alone(project, tmp_path):
+    """No network, and not one object copied out of the cache."""
+    sha = _upstream_commit(tmp_path / "upstream")
+    cache_dir = tmp_path / "cache"
+    cache = git.Repo.init(cache_dir, bare=True)
+    cache.git.fetch(str(tmp_path / "upstream"), "main")
+    cache.git.update_ref("refs/remotes/OCA/16.0", sha)
+    # any fetch from the submodule's url fails
+    url = "https://example.invalid/sub.git"
+    _register_submodule(url, sha)
+    mock_pending_merge_repo_paths("sub", src=False)
+    remotes = {
+        "OCA": "git@github.com:OCA/sub.git",
+        "camptocamp": "git@github.com:camptocamp/sub.git",
+    }
+    with (
+        mock.patch(
+            "odoo_tools.utils.git.find_autoshare_repository",
+            return_value=(None, _make_autoshare_repo(cache_dir)),
+        ),
+        mock.patch("odoo_tools.utils.git.fetch_targeted") as mock_fetch,
+    ):
+        git_utils.submodule_update("sub")
+    mock_fetch.assert_not_called()
+    sub = git.Repo(Path(root_path()) / "sub")
+    assert sub.head.commit.hexsha == sha
+    assert sub.git.rev_parse("refs/c2c-sync/pinned") == sha
+    assert _own_objects(sub) == 0
+    # the remotes of the pending-merges file, added and not fetched
+    assert git_utils.get_remotes(Path(root_path()) / "sub") == {
+        "origin": url,
+        **remotes,
+    }
+    assert not [ref for ref in sub.refs if ref.path.startswith("refs/remotes/OCA")]
+
+
+@pytest.mark.project_setup(git_init=True)
+def test_a_commit_missing_from_the_cache_is_fetched_into_it(
+    project, tmp_path, monkeypatch
+):
+    """Into the cache rather than the submodule, where every new checkout of
+    the project would fetch it again."""
+    sha = _upstream_commit(tmp_path / "sub.git")
+    cache_dir = tmp_path / "cache"
+    cache = git.Repo.init(cache_dir, bare=True)
+    # A url standing for the upstream repository: git clones a local path
+    # without rewriting it, which would bypass the cache.
+    url = "https://example.invalid/sub.git"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{tmp_path}/.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://example.invalid/")
+    _register_submodule(url, sha)
+    with mock.patch(
+        "odoo_tools.utils.git.find_autoshare_repository",
+        return_value=(None, _make_autoshare_repo(cache_dir)),
+    ):
+        git_utils.submodule_update("sub")
+    assert cache.git.cat_file("-t", sha) == "commit"
+    sub = git.Repo(Path(root_path()) / "sub")
+    assert sub.head.commit.hexsha == sha
+    assert _own_objects(sub) == 0
+
+
+@pytest.mark.project_setup(git_init=True)
+def test_a_commit_in_the_cache_is_cloned_from_it_with_a_url_changed_locally(
+    project, tmp_path
+):
+    """The cache stands in for the url git clones from, the superproject's
+    config, rather than the one .gitmodules has."""
+    sha = _upstream_commit(tmp_path / "upstream")
+    cache_dir = tmp_path / "cache"
+    git.Repo.init(cache_dir, bare=True).git.fetch(str(tmp_path / "upstream"), "main")
+    _register_submodule("https://example.invalid/sub.git", sha)
+    configured_url = "https://example.invalid/changed/sub.git"
+    git.Repo(root_path()).git.config("submodule.sub.url", configured_url)
+    with mock.patch(
+        "odoo_tools.utils.git.find_autoshare_repository",
+        return_value=(None, _make_autoshare_repo(cache_dir)),
+    ):
+        git_utils.submodule_update("sub")
+    sub = git.Repo(Path(root_path()) / "sub")
+    assert sub.head.commit.hexsha == sha
+    assert sub.remote("origin").url == configured_url
+
+
+@pytest.mark.project_setup(git_init=True)
+def test_a_failed_clone_from_the_cache_falls_back_to_submodule_update(
+    project, tmp_path
+):
+    sha = _upstream_commit(tmp_path / "upstream")
+    cache_dir = tmp_path / "cache"
+    git.Repo.init(cache_dir, bare=True).git.fetch(str(tmp_path / "upstream"), "main")
+    _register_submodule("https://example.invalid/sub.git", sha)
+    real_run = git_utils.run
+
+    def run(cmd, *args, **kwargs):
+        if "insteadOf" in " ".join(cmd):
+            raise subprocess.CalledProcessError(128, cmd)
+        if cmd[:3] == ["git", "submodule", "update"]:
+            return ""
+        return real_run(cmd, *args, **kwargs)
+
+    with (
+        mock.patch(
+            "odoo_tools.utils.git.find_autoshare_repository",
+            return_value=(None, _make_autoshare_repo(cache_dir)),
+        ),
+        mock.patch("odoo_tools.utils.git.run", side_effect=run) as mock_run,
+    ):
+        git_utils.submodule_update("sub")
+    assert (
+        mock.call(
+            ["git", "submodule", "update", "--reference", str(cache_dir), "--", "sub"],
+            cwd=root_path(),
+            check=True,
+        )
+        in mock_run.call_args_list
+    )
+
+
+@pytest.mark.project_setup(git_init=True)
+def test_a_cloned_submodule_takes_a_missing_commit_from_the_cache(project, tmp_path):
+    upstream = tmp_path / "upstream"
+    _upstream_commit(upstream)
+    # cloned without the cache, and so holding objects of its own
+    sub_dir = Path(root_path()) / "sub"
+    sub = git.Repo.clone_from(str(upstream), sub_dir)
+    upstream_repo = git.Repo(upstream)
+    upstream_repo.git.commit("--allow-empty", "-m", "next")
+    sha = upstream_repo.head.commit.hexsha
+    cache_dir = tmp_path / "cache"
+    git.Repo.init(cache_dir, bare=True).git.fetch(str(upstream), "main")
+    # any fetch from the submodule's url fails
+    url = "https://example.invalid/sub.git"
+    _register_submodule(url, sha)
+    sub.git.remote("set-url", "origin", url)
+    with mock.patch(
+        "odoo_tools.utils.git.find_autoshare_repository",
+        return_value=(None, _make_autoshare_repo(cache_dir)),
+    ):
+        git_utils.submodule_update("sub")
+    assert sub.head.commit.hexsha == sha
+    # only for this one command: the submodule keeps its own url
+    assert sub.remote("origin").url == url
+
+
+@with_submodules
+def test_a_commit_the_cache_cannot_get_falls_back_to_submodule_update(
+    project, tmp_path
+):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    with (
+        mock.patch("odoo_tools.utils.git.run") as mock_run,
+        mock.patch(
+            "odoo_tools.utils.git.find_autoshare_repository",
+            return_value=(None, _make_autoshare_repo(cache_dir)),
+        ),
+        mock.patch("odoo_tools.utils.git.setup_submodule_remotes"),
+        mock.patch("odoo_tools.utils.git.get_pinned_sha", return_value="abc123"),
+        mock.patch("odoo_tools.utils.git.commit_exists", return_value=False),
+        mock.patch("odoo_tools.utils.git.fetch_commit_into_cache", return_value=False),
+    ):
+        git_utils.submodule_update(SUBMODULE)
+    assert (
+        mock.call(
+            [
+                "git",
+                "submodule",
+                "update",
+                "--reference",
+                str(cache_dir),
+                "--",
+                SUBMODULE,
+            ],
+            cwd=root_path(),
+            check=True,
+        )
+        in mock_run.call_args_list
     )
 
 
