@@ -220,6 +220,13 @@ class Repo:
         repo_relpath = ".." / self.path
         return data.get(repo_relpath.as_posix(), {})
 
+    def remotes(self) -> dict[str, str]:
+        """The remotes the pending-merges file declares, by name."""
+        if not self.abs_merges_path.exists():
+            return {}
+        # A file whose contents are commented out has no config at all.
+        return dict((self.merges_config() or {}).get("remotes") or {})
+
     def update_merges_config(self, config):
         # get former config if any
         if self.abs_merges_path.exists():
