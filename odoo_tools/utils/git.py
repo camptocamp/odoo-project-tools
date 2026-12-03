@@ -102,18 +102,23 @@ def ensure_remote(git_dir: str | Path, remote_name: str, url: str) -> bool:
     return True
 
 
-def fetch_targeted(git_dir: str | Path, remote_name: str, refspec: str) -> None:
-    """Fetch a single refspec from a named remote, emitting a warning on failure."""
+def fetch_targeted(git_dir: str | Path, source: str, refspec: str) -> bool:
+    """Fetch a single refspec from ``source``, a remote name or a url.
+
+    Returns False, emitting a warning, on failure.
+    """
     try:
         run(
-            ["git", "-C", str(git_dir), "fetch", remote_name, refspec],
+            ["git", "-C", str(git_dir), "fetch", source, refspec],
             check=True,
         )
     except subprocess.CalledProcessError as e:
         ui.echo(
-            f"WARNING: fetch {remote_name} {refspec} in {git_dir} failed: {e}",
+            f"WARNING: fetch {source} {refspec} in {git_dir} failed: {e}",
             fg="yellow",
         )
+        return False
+    return True
 
 
 def pending_merge_remotes(path: str | PathLike) -> dict[str, str]:
@@ -210,12 +215,28 @@ def pin_submodule_commit(repo_path: str | Path, pinned_sha: str) -> bool:
     return True
 
 
+def fetch_commit_into_cache(cache_dir: str | Path, url: str, sha: str) -> bool:
+    """Make sure the git-autoshare cache has a commit, fetching it from ``url``.
+
+    Only that commit is fetched, by its sha: GitHub serves any commit a branch
+    reaches, and the cache's own refs tell it what not to send.
+
+    Returns False, with a warning, when the fetch fails.
+    """
+    if not commit_exists(cache_dir, sha):
+        ui.echo(f"Fetching {sha} into the git-autoshare cache")
+        if not fetch_targeted(cache_dir, url, sha):
+            return False
+    return True
+
+
 class SubmoduleInfo(NamedTuple):
     path: str
     url: str
     branch: str | None
     exists: bool
     cloned: bool
+    name: str
 
 
 def get_odoo_core(ref, dest="src/odoo", org="odoo"):
@@ -304,7 +325,10 @@ def iter_gitmodules(
         path = Path(build_path(submodule_path))
         exists = path.exists()
         cloned = exists and Path(path / ".git").exists()
-        yield SubmoduleInfo(submodule_path, url, info.get("branch"), exists, cloned)
+        name = section.removeprefix('submodule "').removesuffix('"')
+        yield SubmoduleInfo(
+            submodule_path, url, info.get("branch"), exists, cloned, name
+        )
 
 
 def preload_submodule_state() -> None:
@@ -415,7 +439,7 @@ def submodule_update(
     """
     root = root_path()
     if not _submodule_update_from_local(path, root):
-        _submodule_update_from_remote(path, root, submodule)
+        _submodule_update_by_fetching(path, root, submodule)
 
 
 def _submodule_update_from_local(path: str | PathLike, root: Path) -> bool:
@@ -445,31 +469,40 @@ def _submodule_update_from_local(path: str | PathLike, root: Path) -> bool:
     return True
 
 
-def _submodule_update_from_remote(
+def _submodule_update_by_fetching(
     path: str | PathLike, root: Path, submodule: SubmoduleInfo | None
 ) -> None:
     """Fetch the recorded commit and check it out.
 
-    Through the git-autoshare cache when there is one, which is brought up to
-    date first. The submodule then gets the remotes of its pending-merges file,
-    and the commit is pinned once it is here.
+    Through the git-autoshare cache when there is one: see
+    :func:`_submodule_update_from_cache`. Otherwise, or when the commit cannot
+    be had there, with ``git submodule update``. Either way the submodule gets
+    the remotes of its pending-merges file, and the commit is pinned.
     """
-    args = []
-    # Use git-autoshare if available
+    cache_dir = None
     if submodule is None:
         submodule = next(iter_gitmodules(filter_path=path), None)
     if submodule:
         ui.echo(f"Updating submodule {submodule.path}")
         __, autoshare_repo = find_autoshare_repository([submodule.url])
         if autoshare_repo:
-            if not Path(autoshare_repo.repo_dir).exists():
+            cache_dir = autoshare_repo.repo_dir
+            if not Path(cache_dir).exists():
                 prefetch_autoshare(submodule.url)
-            args += ["--reference", autoshare_repo.repo_dir]
         else:
             ui.echo(
                 f"Auto-share conf not found for {submodule.url}. You may want to check your auto-share configuration."
             )
-    run(["git", "submodule", "update", *args, "--", str(path)], cwd=root, check=True)
+    updated_from_cache = bool(submodule and cache_dir) and (
+        _submodule_update_from_cache(submodule, root, cache_dir)
+    )
+    if not updated_from_cache:
+        reference = ["--reference", cache_dir] if cache_dir else []
+        run(
+            ["git", "submodule", "update", *reference, "--", str(path)],
+            cwd=root,
+            check=True,
+        )
     if submodule and Path(build_path(submodule.path)).exists():
         setup_submodule_remotes(
             build_path(submodule.path), pending_merge_remotes(submodule.path)
@@ -479,6 +512,103 @@ def _submodule_update_from_remote(
         pinned_sha = get_pinned_sha(submodule.path, cwd=root)
         if pinned_sha:
             pin_submodule_commit(build_path(submodule.path), pinned_sha)
+
+
+def _submodule_update_from_cache(
+    submodule: SubmoduleInfo, root: Path, cache_dir: str
+) -> bool:
+    """Check out the recorded commit from the git-autoshare cache.
+
+    A commit the cache lacks is fetched into the cache, by its sha, not into
+    the submodule: there, every new checkout of the project would fetch it
+    again. A commit the cache already has costs no network at all. The
+    submodule then gets it from the cache: see :func:`_checkout_through_cache`.
+
+    The commit is fetched from the url the superproject's config has, which is
+    the one git clones from: it differs from ``.gitmodules`` for a relative
+    url, or one changed locally.
+
+    Returns False, having checked out nothing, when there is no recorded
+    commit, the submodule is not registered, or the commit cannot be fetched
+    into the cache, or from there into the submodule.
+    """
+    pinned_sha = get_pinned_sha(submodule.path, cwd=root)
+    if not pinned_sha:
+        return False
+    configured_url = _configured_submodule_url(submodule, root)
+    if not configured_url:
+        return False
+    if not fetch_commit_into_cache(cache_dir, configured_url, pinned_sha):
+        return False
+    return _checkout_through_cache(submodule, root, cache_dir, configured_url)
+
+
+def _configured_submodule_url(submodule: SubmoduleInfo, root: Path) -> str | None:
+    """The submodule's url in the superproject's config, None if unregistered."""
+    try:
+        return (
+            run(
+                ["git", "config", "--get", f"submodule.{submodule.name}.url"],
+                cwd=root,
+                check=True,
+                quiet=True,
+            )
+            or None
+        )
+    except subprocess.CalledProcessError:
+        return None
+
+
+def _checkout_through_cache(
+    submodule: SubmoduleInfo,
+    root: Path,
+    cache_dir: str,
+    configured_url: str,
+) -> bool:
+    """Check out the submodule's commit, getting it from the git-autoshare
+    cache alone.
+
+    ``git submodule update``, with the cache's url standing in for the
+    submodule's for this one command: whatever git would get from the
+    submodule's url, it gets from the cache. That is the clone of one not
+    cloned yet, which ``--reference`` makes borrow the cache's objects, and
+    the fetch of a commit one already cloned does not have.
+
+    A ``file://`` url rather than a path: a local clone hardlinks or copies
+    every object, where a transport copies none that the reference has. Git
+    refuses the file transport inside ``git submodule`` unless told otherwise.
+
+    ``insteadOf`` has to match the url git uses, ``configured_url``. A
+    submodule whose ``origin`` was changed by hand fetches from there instead.
+
+    Returns False, with a warning, when the update fails.
+    """
+    try:
+        run(
+            [
+                "git",
+                "-c",
+                "protocol.file.allow=always",
+                "-c",
+                f"url.file://{cache_dir}.insteadOf={configured_url}",
+                "submodule",
+                "update",
+                "--reference",
+                cache_dir,
+                "--",
+                submodule.path,
+            ],
+            cwd=root,
+            check=True,
+        )
+    except subprocess.CalledProcessError as e:
+        ui.echo(
+            f"WARNING: updating {submodule.path} from the git-autoshare cache "
+            f"failed: {e}",
+            fg="yellow",
+        )
+        return False
+    return True
 
 
 def submodule_set_url(repo_path, url, remote="origin"):
