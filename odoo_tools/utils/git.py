@@ -4,7 +4,6 @@
 import subprocess
 import threading
 from collections.abc import Iterator
-from functools import cache
 from os import PathLike
 from pathlib import Path
 from typing import NamedTuple
@@ -17,7 +16,7 @@ from . import ui
 from .config import config as proj_config
 from .os_exec import run
 from .path import build_path, root_path
-from .proj import get_odoo_version, get_project_id, get_project_manifest
+from .proj import get_odoo_version, get_project_manifest
 
 _superproject_lock = threading.Lock()
 
@@ -43,11 +42,6 @@ def run_in_superproject(cmd, **kwargs):
         return run(cmd, cwd=root_path(), check=True, **kwargs)
 
 
-def _repo_name_from_url(url: str) -> str:
-    """Extract repository name from a GitHub SSH or HTTPS URL."""
-    return url.rstrip("/").split("/")[-1].removesuffix(".git")
-
-
 def remote_exists(git_dir: str | Path, remote_name: str) -> bool:
     """Return True if the named remote exists in the repo at git_dir.
 
@@ -60,29 +54,6 @@ def remote_exists(git_dir: str | Path, remote_name: str) -> bool:
             check=True,
             quiet=True,
         )
-    except subprocess.CalledProcessError:
-        return False
-    return True
-
-
-@cache
-def remote_repo_exists(url: str) -> bool:
-    """Return True if the github repository at ``url`` is reachable.
-
-    Used to avoid registering a remote that points to a non-existent repository.
-    A dangling remote breaks git's fallback ``fetch --all`` with
-    ``Repository not found``, which is exactly what registering targeted remotes
-    is meant to prevent.
-
-    Results are cached because ``setup_submodule_remotes`` is called twice per
-    submodule (autoshare cache and working tree), so the network probe would
-    otherwise be repeated.
-    """
-    try:
-        # Asking for one ref rather than none narrows the advertisement the
-        # server sends from every ref it has to a single line, which on a
-        # repository with thousands of branches is the whole cost of the probe.
-        run(["git", "ls-remote", url, "HEAD"], check=True, quiet=True)
     except subprocess.CalledProcessError:
         return False
     return True
@@ -145,51 +116,32 @@ def fetch_targeted(git_dir: str | Path, remote_name: str, refspec: str) -> None:
         )
 
 
-def setup_submodule_remotes(
-    repo_path: str | Path,
-    submodule_url: str,
-    base_branch: str,
-    project_id: str | None,
-    company_remote: str,
-) -> None:
-    """Ensure OCA and <company_remote> (e.g. camptocamp) remotes exist and fetch targeted branches.
+def pending_merge_remotes(path: str | PathLike) -> dict[str, str]:
+    """The remotes the submodule's pending-merges file declares, by name.
 
-    Fetch strategy:
-      OCA              -> base branch only (e.g. refs/heads/18.0)
-      <company_remote> -> merge-branch-<project_id>-* only (skipped when project_id is None)
-
-    A remote is only added when the corresponding github repository actually
-    exists. Many submodules are not OCA repositories (e.g. private
-    ``<company_remote>/...`` modules), so blindly adding an ``OCA/<repo>`` remote
-    would point at a non-existent repository and break git's fallback fetch.
-
-    The (network) existence probe is skipped when the remote is already
-    configured locally: an existing remote is trusted and only re-fetched.
-
-    Safe to call on both submodule working trees and autoshare bare caches.
+    Empty for a submodule without one: it follows its ``origin`` alone.
     """
-    repo_name = _repo_name_from_url(submodule_url)
-    oca_url = f"git@github.com:OCA/{repo_name}.git"
-    c2c_url = f"git@github.com:{company_remote}/{repo_name}.git"
+    # Imported here: pending_merge builds on this module.
+    from .pending_merge import Repo
 
-    if remote_exists(repo_path, "OCA") or remote_repo_exists(oca_url):
-        ensure_remote(repo_path, "OCA", oca_url)
-        fetch_targeted(
-            repo_path,
-            "OCA",
-            f"+refs/heads/{base_branch}:refs/remotes/OCA/{base_branch}",
-        )
+    return Repo(path, path_check=False).remotes()
 
-    if project_id and (
-        remote_exists(repo_path, company_remote) or remote_repo_exists(c2c_url)
-    ):
-        ensure_remote(repo_path, company_remote, c2c_url)
-        fetch_targeted(
-            repo_path,
-            company_remote,
-            f"+refs/heads/merge-branch-{project_id}-*"
-            f":refs/remotes/{company_remote}/merge-branch-{project_id}-*",
-        )
+
+def setup_submodule_remotes(repo_path: str | Path, remotes: dict[str, str]) -> None:
+    """Add the given remotes to a submodule, those it does not have already.
+
+    Added, not fetched: the submodule needs none of their branches to check out
+    its commit, and whoever works in it fetches what they need.
+    """
+    if not remotes:
+        return
+    existing = get_remotes(repo_path)
+    for remote_name, url in remotes.items():
+        if remote_name not in existing:
+            run(
+                ["git", "-C", str(repo_path), "remote", "add", remote_name, url],
+                check=True,
+            )
 
 
 def get_pinned_sha(
@@ -472,9 +424,7 @@ def _submodule_update_from_local(path: str | PathLike, root: Path) -> bool:
     ``git submodule update`` does not ask whether it has the commit, but
     whether a ref reaches it, and fetches when none does. A commit taken from a
     merge branch that has since been rebased is reached by none, so going back
-    to a project branch would otherwise fetch everything again -- along with
-    the targeted fetches :func:`_submodule_update_from_remote` does on both
-    sides of it.
+    to a project branch would otherwise fetch everything again.
 
     Returns False, having done nothing, when the submodule is not cloned or
     the commit is not in its object store (alternates included).
@@ -501,52 +451,31 @@ def _submodule_update_from_remote(
     """Fetch the recorded commit and check it out.
 
     Through the git-autoshare cache when there is one, which is brought up to
-    date first. The OCA and <company_remote> branches are fetched on both sides
-    of the update, and the commit pinned once it is here.
+    date first. The submodule then gets the remotes of its pending-merges file,
+    and the commit is pinned once it is here.
     """
     args = []
     # Use git-autoshare if available
     if submodule is None:
         submodule = next(iter_gitmodules(filter_path=path), None)
-    project_id: str | None = None
-    base_branch: str = get_odoo_version()
-    company_remote = proj_config.company_git_remote
     if submodule:
         ui.echo(f"Updating submodule {submodule.path}")
-        project_id = get_project_id(raise_if_missing=False)
-        base_branch = submodule.branch or base_branch
         __, autoshare_repo = find_autoshare_repository([submodule.url])
         if autoshare_repo:
             if not Path(autoshare_repo.repo_dir).exists():
                 prefetch_autoshare(submodule.url)
-            # Populate the autoshare cache with targeted OCA/<company_remote> refs so
-            # that the recorded commit is reachable from a named ref in the cache.
-            # This prevents git's fallback fetch from reaching parent-repo remotes
-            # (including any 'me' remote) via blocked file:// transport.
-            setup_submodule_remotes(
-                autoshare_repo.repo_dir,
-                submodule.url,
-                base_branch,
-                project_id,
-                company_remote,
-            )
             args += ["--reference", autoshare_repo.repo_dir]
         else:
             ui.echo(
                 f"Auto-share conf not found for {submodule.url}. You may want to check your auto-share configuration."
             )
     run(["git", "submodule", "update", *args, "--", str(path)], cwd=root, check=True)
-    # After the submodule is updated: ensure it has OCA/<company_remote> remotes and
-    # pin the recorded commit so subsequent git operations never trigger the
-    # fallback fetch path.
     if submodule and Path(build_path(submodule.path)).exists():
         setup_submodule_remotes(
-            build_path(submodule.path),
-            submodule.url,
-            base_branch,
-            project_id,
-            company_remote,
+            build_path(submodule.path), pending_merge_remotes(submodule.path)
         )
+        # Pin the recorded commit so subsequent git operations never trigger
+        # the fallback fetch path.
         pinned_sha = get_pinned_sha(submodule.path, cwd=root)
         if pinned_sha:
             pin_submodule_commit(build_path(submodule.path), pinned_sha)

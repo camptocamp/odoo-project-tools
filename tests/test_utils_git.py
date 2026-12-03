@@ -14,12 +14,14 @@ from odoo_tools.utils import git as git_utils
 from odoo_tools.utils import proj as proj_utils
 from odoo_tools.utils import ui
 from odoo_tools.utils.path import build_path, root_path
+from odoo_tools.utils.pending_merge import Repo
 
 from .common import (
     GITMODULES,
     MockSubprocessRun,
     assert_no_chdir,
     init_test_repo,
+    mock_pending_merge_repo_paths,
     mock_subprocess,
     peak_counter,
     plain_console,
@@ -55,27 +57,6 @@ def test_get_project_id_not_set(project):
     assert proj_utils.get_project_id(raise_if_missing=False) is None
     with pytest.raises(ProjectConfigException):
         proj_utils.get_project_id()
-
-
-# ── _repo_name_from_url ───────────────────────────────────────────────────────
-
-
-def test_repo_name_from_url_ssh():
-    assert (
-        git_utils._repo_name_from_url("git@github.com:OCA/account-payment.git")
-        == "account-payment"
-    )
-
-
-def test_repo_name_from_url_camptocamp():
-    assert (
-        git_utils._repo_name_from_url("git@github.com:camptocamp/storage.git")
-        == "storage"
-    )
-
-
-def test_repo_name_from_url_trailing_slash():
-    assert git_utils._repo_name_from_url("git@github.com:OCA/foo.git/") == "foo"
 
 
 # ── remote_exists ────────────────────────────────────────────────────────────
@@ -194,177 +175,48 @@ def test_fetch_targeted_warns_on_failure():
 # ── setup_submodule_remotes ───────────────────────────────────────────────────
 
 
-def test_setup_submodule_remotes_with_project_id():
-    with (
-        mock.patch("odoo_tools.utils.git.remote_exists", return_value=False),
-        mock.patch("odoo_tools.utils.git.ensure_remote") as mock_ensure,
-        mock.patch("odoo_tools.utils.git.fetch_targeted") as mock_fetch,
-        mock.patch("odoo_tools.utils.git.remote_repo_exists", return_value=True),
-    ):
-        git_utils.setup_submodule_remotes(
-            "/cache/account-payment",
-            "git@github.com:camptocamp/account-payment.git",
-            "18.0",
-            "1289",
-            "camptocamp",
-        )
-        assert mock_ensure.call_count == 2
-        mock_ensure.assert_any_call(
-            "/cache/account-payment", "OCA", "git@github.com:OCA/account-payment.git"
-        )
-        mock_ensure.assert_any_call(
-            "/cache/account-payment",
-            "camptocamp",
-            "git@github.com:camptocamp/account-payment.git",
-        )
-        assert mock_fetch.call_count == 2
-        mock_fetch.assert_any_call(
-            "/cache/account-payment",
-            "OCA",
-            "+refs/heads/18.0:refs/remotes/OCA/18.0",
-        )
-        mock_fetch.assert_any_call(
-            "/cache/account-payment",
-            "camptocamp",
-            "+refs/heads/merge-branch-1289-*:refs/remotes/camptocamp/merge-branch-1289-*",
-        )
-
-
-def test_setup_submodule_remotes_without_project_id():
-    with (
-        mock.patch("odoo_tools.utils.git.remote_exists", return_value=False),
-        mock.patch("odoo_tools.utils.git.ensure_remote") as mock_ensure,
-        mock.patch("odoo_tools.utils.git.fetch_targeted") as mock_fetch,
-        mock.patch("odoo_tools.utils.git.remote_repo_exists", return_value=True),
-    ):
-        git_utils.setup_submodule_remotes(
-            "/cache/account-payment",
-            "git@github.com:camptocamp/account-payment.git",
-            "18.0",
-            None,
-            "camptocamp",
-        )
-        # Only OCA should be set up; camptocamp fetch is skipped when project_id is None
-        mock_ensure.assert_called_once_with(
-            "/cache/account-payment", "OCA", "git@github.com:OCA/account-payment.git"
-        )
-        mock_fetch.assert_called_once_with(
-            "/cache/account-payment",
-            "OCA",
-            "+refs/heads/18.0:refs/remotes/OCA/18.0",
-        )
-
-
-def test_setup_submodule_remotes_skips_missing_oca():
-    """Regression test for #230.
-
-    A non-OCA submodule (e.g. a private ``camptocamp/odoo-tools`` module) has no
-    ``OCA/odoo-tools`` counterpart, so the OCA remote must not be added. The
-    company remote, which does exist, is still set up.
-    """
-
-    def repo_exists(url):
-        return not url.startswith("git@github.com:OCA/")
-
-    with (
-        mock.patch("odoo_tools.utils.git.remote_exists", return_value=False),
-        mock.patch("odoo_tools.utils.git.ensure_remote") as mock_ensure,
-        mock.patch("odoo_tools.utils.git.fetch_targeted") as mock_fetch,
-        mock.patch("odoo_tools.utils.git.remote_repo_exists", side_effect=repo_exists),
-    ):
-        git_utils.setup_submodule_remotes(
-            "/cache/odoo-tools",
-            "git@github.com:camptocamp/odoo-tools.git",
-            "18.0",
-            "1289",
-            "camptocamp",
-        )
-        # OCA remote must NOT be added (OCA/odoo-tools does not exist)
-        mock_ensure.assert_called_once_with(
-            "/cache/odoo-tools",
-            "camptocamp",
-            "git@github.com:camptocamp/odoo-tools.git",
-        )
-        mock_fetch.assert_called_once_with(
-            "/cache/odoo-tools",
-            "camptocamp",
-            "+refs/heads/merge-branch-1289-*:refs/remotes/camptocamp/merge-branch-1289-*",
-        )
-
-
-def test_setup_submodule_remotes_skips_missing_company_fork():
-    """A submodule without a company fork must not get a dangling company remote."""
-
-    def repo_exists(url):
-        return url.startswith("git@github.com:OCA/")
-
-    with (
-        mock.patch("odoo_tools.utils.git.remote_exists", return_value=False),
-        mock.patch("odoo_tools.utils.git.ensure_remote") as mock_ensure,
-        mock.patch("odoo_tools.utils.git.fetch_targeted") as mock_fetch,
-        mock.patch("odoo_tools.utils.git.remote_repo_exists", side_effect=repo_exists),
-    ):
-        git_utils.setup_submodule_remotes(
-            "/cache/account-payment",
-            "git@github.com:OCA/account-payment.git",
-            "18.0",
-            "1289",
-            "camptocamp",
-        )
-        # Only the OCA remote is set up; the missing company fork is skipped
-        mock_ensure.assert_called_once_with(
-            "/cache/account-payment", "OCA", "git@github.com:OCA/account-payment.git"
-        )
-        mock_fetch.assert_called_once_with(
-            "/cache/account-payment",
-            "OCA",
-            "+refs/heads/18.0:refs/remotes/OCA/18.0",
-        )
-
-
-def test_setup_submodule_remotes_skips_probe_when_remote_present():
-    """When the remotes are already configured locally, skip the network probe."""
-    with (
-        mock.patch("odoo_tools.utils.git.remote_exists", return_value=True),
-        mock.patch("odoo_tools.utils.git.ensure_remote") as mock_ensure,
-        mock.patch("odoo_tools.utils.git.fetch_targeted") as mock_fetch,
-        mock.patch("odoo_tools.utils.git.remote_repo_exists") as mock_probe,
-    ):
-        git_utils.setup_submodule_remotes(
-            "/cache/account-payment",
-            "git@github.com:camptocamp/account-payment.git",
-            "18.0",
-            "1289",
-            "camptocamp",
-        )
-        # No network probe when both remotes are already present
-        mock_probe.assert_not_called()
-        # Both remotes are still (idempotently) ensured and re-fetched
-        assert mock_ensure.call_count == 2
-        assert mock_fetch.call_count == 2
-
-
-# ── remote_repo_exists ────────────────────────────────────────────────────────
-
-
-def test_remote_repo_exists_true():
-    git_utils.remote_repo_exists.cache_clear()
-    with mock.patch("odoo_tools.utils.git.run") as mock_run:
-        assert git_utils.remote_repo_exists("git@github.com:OCA/account-payment.git")
-    mock_run.assert_called_once_with(
-        ["git", "ls-remote", "git@github.com:OCA/account-payment.git", "HEAD"],
-        check=True,
-        quiet=True,
+def test_setup_submodule_remotes_adds_those_missing(tmp_path):
+    repo = git.Repo.init(tmp_path)
+    repo.git.remote("add", "OCA", "git@github.com:OCA/mine.git")
+    git_utils.setup_submodule_remotes(
+        tmp_path,
+        {
+            "OCA": "git@github.com:OCA/account-payment.git",
+            "camptocamp": "git@github.com:camptocamp/account-payment.git",
+        },
     )
+    assert git_utils.get_remotes(tmp_path) == {
+        # an existing remote is left as it is
+        "OCA": "git@github.com:OCA/mine.git",
+        "camptocamp": "git@github.com:camptocamp/account-payment.git",
+    }
 
 
-def test_remote_repo_exists_false():
-    git_utils.remote_repo_exists.cache_clear()
-    with mock.patch(
-        "odoo_tools.utils.git.run",
-        side_effect=subprocess.CalledProcessError(128, "git"),
-    ):
-        assert not git_utils.remote_repo_exists("git@github.com:OCA/odoo-tools.git")
+# ── pending_merge_remotes ─────────────────────────────────────────────────────
+
+
+@pytest.mark.project_setup()
+def test_pending_merge_remotes_reads_the_pending_merges_file(project):
+    mock_pending_merge_repo_paths("account-closing", src=False)
+    assert git_utils.pending_merge_remotes(SUBMODULE) == {
+        "OCA": "git@github.com:OCA/account-closing.git",
+        "camptocamp": "git@github.com:camptocamp/account-closing.git",
+    }
+
+
+@pytest.mark.project_setup()
+def test_pending_merge_remotes_without_a_pending_merges_file(project):
+    assert git_utils.pending_merge_remotes(SUBMODULE) == {}
+
+
+@pytest.mark.project_setup()
+def test_pending_merge_remotes_with_its_contents_commented_out(project):
+    mock_pending_merge_repo_paths("account-closing", src=False)
+    merges_path = Repo("account-closing", path_check=False).abs_merges_path
+    # the repository's key, and nothing under it
+    key, *contents = merges_path.read_text().strip().splitlines()
+    merges_path.write_text("\n".join([key, *(f"# {line}" for line in contents)]))
+    assert git_utils.pending_merge_remotes(SUBMODULE) == {}
 
 
 # ── get_pinned_sha ────────────────────────────────────────────────────────────
@@ -452,56 +304,6 @@ def test_pin_submodule_commit_not_in_store():
 
 #: The first submodule declared in the `fake-gitmodules` fixture.
 SUBMODULE = "odoo/external-src/account-closing"
-
-
-@pytest.mark.project_setup(
-    manifest=dict(odoo_version="18.0", project_id="1289"),
-    proj_version="18.0.1.0.0",
-    extra_files=GITMODULES,
-)
-def test_submodule_update_populates_autoshare_remotes(project, tmp_path):
-    """When autoshare cache exists, setup_submodule_remotes is called on it."""
-    cache_dir = tmp_path / "autoshare-cache"
-    cache_dir.mkdir()
-    autoshare_repo = _make_autoshare_repo(cache_dir)
-
-    mock_fn = MockSubprocessRun(
-        [
-            {
-                "args": [
-                    "git",
-                    "submodule",
-                    "update",
-                    "--reference",
-                    str(cache_dir),
-                    "--",
-                    SUBMODULE,
-                ],
-            },
-        ]
-    )
-    with (
-        mock_subprocess(mock_fn),
-        mock.patch(
-            "odoo_tools.utils.git.find_autoshare_repository",
-            return_value=(None, autoshare_repo),
-        ),
-        mock.patch(
-            "odoo_tools.utils.git.setup_submodule_remotes"
-        ) as mock_setup_remotes,
-        mock.patch("odoo_tools.utils.git.get_pinned_sha", return_value=None),
-    ):
-        git_utils.submodule_update("odoo/external-src/account-closing")
-
-    # setup_submodule_remotes should have been called for the autoshare cache.
-    # The base branch comes from .gitmodules — fake-gitmodules sets it to "16.0".
-    mock_setup_remotes.assert_called_once_with(
-        str(cache_dir),
-        "git@github.com:OCA/account-closing.git",
-        "16.0",
-        "1289",
-        "camptocamp",
-    )
 
 
 @pytest.mark.project_setup(
