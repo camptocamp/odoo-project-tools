@@ -11,10 +11,11 @@ from typing import NamedTuple
 from git.config import GitConfigParser
 from git_autoshare.core import config as autoshare_config
 from git_autoshare.core import find_autoshare_repository
+from git_autoshare.giturlparse import parse as parse_git_url
 
 from . import ui
 from .config import config as proj_config
-from .os_exec import run
+from .os_exec import run, run_binary
 from .path import build_path, root_path
 from .proj import get_odoo_version, get_project_manifest
 
@@ -149,7 +150,7 @@ def setup_submodule_remotes(repo_path: str | Path, remotes: dict[str, str]) -> N
             )
 
 
-def get_pinned_sha(
+def get_recorded_commit(
     submodule_path: str | PathLike, cwd: str | Path | None = None
 ) -> str | None:
     """Return the commit SHA the parent repo index records for this submodule.
@@ -187,39 +188,15 @@ def commit_exists(repo_path: str | Path, sha: str) -> bool:
     return True
 
 
-def pin_submodule_commit(repo_path: str | Path, pinned_sha: str) -> bool:
-    """Create refs/c2c-sync/pinned pointing to pinned_sha to prevent fallback fetches.
-
-    When a commit exists in the object store via alternates but is not pointed
-    to by any local ref, git's fallback fetch tries all alternate-repo remotes —
-    including a parent repo's 'me' remote — via blocked file:// transport.
-    Pinning a local ref makes the commit reachable from --all so the fallback
-    never triggers.
-
-    Returns True if the ref was set, False if the commit is not in the object store.
-    """
-    if not commit_exists(repo_path, pinned_sha):
-        # Not in the object store, so there is nothing to point a ref at.
-        return False
-    run(
-        [
-            "git",
-            "-C",
-            str(repo_path),
-            "update-ref",
-            "refs/c2c-sync/pinned",
-            pinned_sha,
-        ],
-        check=True,
-    )
-    return True
-
-
-def fetch_commit_into_cache(cache_dir: str | Path, url: str, sha: str) -> bool:
+def fetch_commit_into_cache(
+    cache_dir: str | Path, url: str, sha: str, base_branch: str
+) -> bool:
     """Make sure the git-autoshare cache has a commit, fetching it from ``url``.
 
     Only that commit is fetched, by its sha: GitHub serves any commit a branch
-    reaches, and the cache's own refs tell it what not to send.
+    reaches, and the cache's own refs tell it what not to send. Its base
+    branch comes along, for :func:`copy_borrowed_commit` to stop at: see
+    :func:`_fetch_base_branch_into_cache`.
 
     Returns False, with a warning, when the fetch fails.
     """
@@ -227,7 +204,187 @@ def fetch_commit_into_cache(cache_dir: str | Path, url: str, sha: str) -> bool:
         ui.echo(f"Fetching {sha} into the git-autoshare cache")
         if not fetch_targeted(cache_dir, url, sha):
             return False
+        _fetch_base_branch_into_cache(cache_dir, url, base_branch)
     return True
+
+
+def _fetch_base_branch_into_cache(
+    cache_dir: str | Path, url: str, base_branch: str
+) -> None:
+    """Bring the cache's copy of ``base_branch`` up to date from ``url``.
+
+    The cache gets its branches when git-autoshare prefetches, so one created
+    since, such as a new Odoo version's, is missing from it, and one moved
+    since lags behind: :func:`copy_borrowed_commit` then has nothing to stop
+    at, or copies more than it needs. Under the name git-autoshare gives it,
+    ``refs/git-autoshare/<org>/heads/<branch>``, which its next prefetch
+    keeps up to date.
+
+    Its own fetch, after the commit's: a remote without the branch would fail
+    the commit's along with it. Only done along with a commit the cache
+    lacks, so that one it has keeps costing no network.
+
+    A failure only warns: the copy has a fallback.
+    """
+    git_url = parse_git_url(url)
+    if not git_url.valid:
+        return
+    fetch_targeted(
+        cache_dir,
+        url,
+        f"+refs/heads/{base_branch}"
+        f":refs/git-autoshare/{git_url.owner}/heads/{base_branch}",
+    )
+
+
+def copy_borrowed_commit(repo_path: str | Path, sha: str, base_branch: str) -> None:
+    """Copy into ``repo_path`` the objects of ``sha`` it only borrows.
+
+    A submodule cloned with ``--reference`` reads its objects from the
+    git-autoshare cache, which knows nothing of it. A commit no ref of the
+    cache reaches, such as one from a merge branch, is one the cache's
+    ``git gc`` drops two weeks later, and the submodule is broken from then
+    on: ``git status`` in the project fails with ``bad object HEAD``.
+
+    So the submodule keeps its own copy of what the commit has that
+    ``base_branch`` does not: the merge commits and the changes of the pull
+    requests, usually little. The rest stays borrowed, safe in the cache as
+    long as the base branch reaches it, and base branches are never rewritten.
+    Without the base branch in the cache, what no ref of the cache reaches is
+    copied instead: what its ``git gc`` would drop, all of it in a cache with
+    no ref at all.
+
+    ``git fetch`` cannot make the copy: an object the submodule can borrow
+    counts as one it has, so it transfers nothing.
+
+    A failure only warns: the checkout is done by then.
+    """
+    cache = next(
+        (
+            repository
+            for repository in _get_alternate_repositories(repo_path)
+            if commit_exists(repository, sha)
+        ),
+        None,
+    )
+    if cache is None:
+        # Not borrowed: the submodule holds the commit itself.
+        return
+    base_refs = run(
+        [
+            "git",
+            "-C",
+            str(cache),
+            "for-each-ref",
+            "--format=%(refname)",
+            f"refs/git-autoshare/*/heads/{base_branch}",
+        ],
+        check=True,
+        quiet=True,
+    ).split()
+    if not base_refs:
+        # What no ref of the cache reaches, which its `git gc` would drop:
+        # usually little, but a branch rewritten later can leave more behind.
+        base_refs = run(
+            ["git", "-C", str(cache), "for-each-ref", "--format=%(refname)"],
+            check=True,
+            quiet=True,
+        ).split()
+        ui.echo(
+            f"WARNING: {cache} has no {base_branch} branch: copying what no "
+            f"ref of it reaches of {sha} instead"
+            # With no ref at all, nothing of it is safe there.
+            + ("" if base_refs else ", which is its whole history")
+            + ". Run `git autoshare-prefetch` to fetch the branch",
+            fg="yellow",
+        )
+    # The revisions go to stdin: a cache without the base branch can have
+    # more refs than a command line takes.
+    revisions = "\n".join([sha, "--not", *base_refs, ""]).encode()
+    try:
+        # None when the base branch reaches the commit: an empty pack is not
+        # worth a file.
+        if not int(
+            run_binary(
+                ["git", "-C", str(cache), "rev-list", "--count", "--stdin"],
+                revisions,
+            )
+        ):
+            return
+        pack_dir = run(
+            [
+                "git",
+                "-C",
+                str(repo_path),
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "objects/pack",
+            ],
+            check=True,
+            quiet=True,
+        ).strip()
+        # Written straight into the submodule, indexed, rather than through
+        # memory: without a ref in the cache to stop at, it is the whole
+        # history.
+        pack_name = run_binary(
+            [
+                "git",
+                "-C",
+                str(cache),
+                "pack-objects",
+                "--revs",
+                "-q",
+                f"{pack_dir}/pack",
+            ],
+            revisions,
+        ).decode()
+        # Kept out of the submodule's own `git gc`: it repacks only what the
+        # cache does not provide, so it would drop the copy while the cache
+        # still has the objects, before the cache's `git gc` drops them too.
+        Path(pack_dir, f"pack-{pack_name.strip()}.keep").touch()
+    except subprocess.CalledProcessError as e:
+        # Bytes from run_binary, text from run.
+        stderr = e.stderr or ""
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode(errors="replace")
+        ui.echo(
+            f"WARNING: copying {sha} from {cache} into {repo_path} failed: {e}: "
+            f"{stderr.strip()}",
+            fg="yellow",
+        )
+
+
+def _get_alternate_repositories(repo_path: str | Path) -> list[Path]:
+    """The repositories ``repo_path`` borrows objects from.
+
+    Those its ``objects/info/alternates`` lists: for a submodule cloned with
+    ``--reference``, the git-autoshare cache.
+    """
+    alternates = Path(
+        run(
+            [
+                "git",
+                "-C",
+                str(repo_path),
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "objects/info/alternates",
+            ],
+            check=True,
+        ).strip()
+    )
+    if not alternates.exists():
+        return []
+    # Each line is an objects directory, relative to ours: its parent is the
+    # repository.
+    objects_dir = alternates.parent.parent
+    return [
+        (objects_dir / line.strip()).parent
+        for line in alternates.read_text().splitlines()
+        if line.strip()
+    ]
 
 
 class SubmoduleInfo(NamedTuple):
@@ -438,11 +595,25 @@ def submodule_update(
         has it, and passing it spares a re-parse per submodule.
     """
     root = root_path()
-    if not _submodule_update_from_local(path, root):
-        _submodule_update_by_fetching(path, root, submodule)
+    if submodule is None:
+        submodule = next(iter_gitmodules(filter_path=path), None)
+    recorded_sha = get_recorded_commit(path, cwd=root)
+    if not (recorded_sha and _submodule_update_from_local(path, root, recorded_sha)):
+        _submodule_update_by_fetching(path, root, submodule, recorded_sha)
+    submodule_dir = build_path(path)
+    if recorded_sha and submodule_dir.exists():
+        copy_borrowed_commit(submodule_dir, recorded_sha, _get_base_branch(submodule))
 
 
-def _submodule_update_from_local(path: str | PathLike, root: Path) -> bool:
+def _get_base_branch(submodule: SubmoduleInfo | None) -> str:
+    """The branch a submodule follows: the one ``.gitmodules`` records for
+    it, or else the project's Odoo version."""
+    return (submodule.branch if submodule else None) or get_odoo_version()
+
+
+def _submodule_update_from_local(
+    path: str | PathLike, root: Path, recorded_sha: str
+) -> bool:
     """Check out the recorded commit without fetching, if it is already here.
 
     ``git submodule update`` does not ask whether it has the commit, but
@@ -454,10 +625,9 @@ def _submodule_update_from_local(path: str | PathLike, root: Path) -> bool:
     the commit is not in its object store (alternates included).
     """
     submodule_dir = build_path(path)
-    if not (submodule_dir / ".git").exists():
-        return False
-    pinned_sha = get_pinned_sha(path, cwd=root)
-    if not pinned_sha or not commit_exists(submodule_dir, pinned_sha):
+    if not (submodule_dir / ".git").exists() or not commit_exists(
+        submodule_dir, recorded_sha
+    ):
         return False
     ui.echo(f"Updating submodule {path} from local objects")
     run(
@@ -465,23 +635,23 @@ def _submodule_update_from_local(path: str | PathLike, root: Path) -> bool:
         cwd=root,
         check=True,
     )
-    pin_submodule_commit(submodule_dir, pinned_sha)
     return True
 
 
 def _submodule_update_by_fetching(
-    path: str | PathLike, root: Path, submodule: SubmoduleInfo | None
+    path: str | PathLike,
+    root: Path,
+    submodule: SubmoduleInfo | None,
+    recorded_sha: str | None,
 ) -> None:
     """Fetch the recorded commit and check it out.
 
     Through the git-autoshare cache when there is one: see
     :func:`_submodule_update_from_cache`. Otherwise, or when the commit cannot
     be had there, with ``git submodule update``. Either way the submodule gets
-    the remotes of its pending-merges file, and the commit is pinned.
+    the remotes of its pending-merges file.
     """
     cache_dir = None
-    if submodule is None:
-        submodule = next(iter_gitmodules(filter_path=path), None)
     if submodule:
         ui.echo(f"Updating submodule {submodule.path}")
         __, autoshare_repo = find_autoshare_repository([submodule.url])
@@ -493,8 +663,8 @@ def _submodule_update_by_fetching(
             ui.echo(
                 f"Auto-share conf not found for {submodule.url}. You may want to check your auto-share configuration."
             )
-    updated_from_cache = bool(submodule and cache_dir) and (
-        _submodule_update_from_cache(submodule, root, cache_dir)
+    updated_from_cache = bool(submodule and cache_dir and recorded_sha) and (
+        _submodule_update_from_cache(submodule, root, cache_dir, recorded_sha)
     )
     if not updated_from_cache:
         reference = ["--reference", cache_dir] if cache_dir else []
@@ -507,15 +677,10 @@ def _submodule_update_by_fetching(
         setup_submodule_remotes(
             build_path(submodule.path), pending_merge_remotes(submodule.path)
         )
-        # Pin the recorded commit so subsequent git operations never trigger
-        # the fallback fetch path.
-        pinned_sha = get_pinned_sha(submodule.path, cwd=root)
-        if pinned_sha:
-            pin_submodule_commit(build_path(submodule.path), pinned_sha)
 
 
 def _submodule_update_from_cache(
-    submodule: SubmoduleInfo, root: Path, cache_dir: str
+    submodule: SubmoduleInfo, root: Path, cache_dir: str, recorded_sha: str
 ) -> bool:
     """Check out the recorded commit from the git-autoshare cache.
 
@@ -528,17 +693,16 @@ def _submodule_update_from_cache(
     the one git clones from: it differs from ``.gitmodules`` for a relative
     url, or one changed locally.
 
-    Returns False, having checked out nothing, when there is no recorded
-    commit, the submodule is not registered, or the commit cannot be fetched
-    into the cache, or from there into the submodule.
+    Returns False, having checked out nothing, when the submodule is not
+    registered, or the commit cannot be fetched into the cache, or from there
+    into the submodule.
     """
-    pinned_sha = get_pinned_sha(submodule.path, cwd=root)
-    if not pinned_sha:
-        return False
     configured_url = _configured_submodule_url(submodule, root)
     if not configured_url:
         return False
-    if not fetch_commit_into_cache(cache_dir, configured_url, pinned_sha):
+    if not fetch_commit_into_cache(
+        cache_dir, configured_url, recorded_sha, _get_base_branch(submodule)
+    ):
         return False
     return _checkout_through_cache(submodule, root, cache_dir, configured_url)
 
@@ -716,7 +880,7 @@ def submodule_upgrade(path, url, branch=None):
     abs_path = str(build_path(path))
     if not branch:
         submodule = next(iter_gitmodules(filter_path=path), None)
-        branch = (submodule.branch if submodule else None) or get_odoo_version()
+        branch = _get_base_branch(submodule)
     # As `git submodule update --force` did: a submodule is not somewhere to
     # keep work, and the checkout below would refuse to move over it.
     run(["git", "-C", abs_path, "reset", "--hard", "HEAD"], check=True)

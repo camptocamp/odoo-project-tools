@@ -382,6 +382,42 @@ def test_terminate_running_processes_kills_a_running_command():
     assert "error" in outcome
 
 
+def test_run_binary_feeds_stdin_and_returns_stdout_as_bytes():
+    data = bytes(range(256))
+    assert exec_utils.run_binary(["cat"], data) == data
+
+
+def test_run_binary_raises_with_stderr():
+    with pytest.raises(subprocess.CalledProcessError) as excinfo:
+        exec_utils.run_binary(["sh", "-c", "echo broken >&2; exit 3"], b"")
+    assert excinfo.value.returncode == 3
+    assert excinfo.value.stderr == b"broken\n"
+
+
+def test_terminate_running_processes_kills_a_running_binary_command():
+    """Registered like any other command, so an interrupt takes it down."""
+    marker = "otools-test-terminate-binary"
+    outcome = {}
+
+    def target():
+        try:
+            exec_utils.run_binary(["sh", "-c", f"sleep 30; echo {marker}"], b"")
+        except subprocess.CalledProcessError as exc:
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=target)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not _pids_of(marker):
+        assert time.monotonic() < deadline, "the command never started"
+        time.sleep(0.05)
+    exec_utils.terminate_running_processes()
+    thread.join(timeout=10)
+    assert not thread.is_alive(), "the command was not unblocked"
+    assert _pids_of(marker) == []
+    assert "error" in outcome
+
+
 def test_run_decodes_as_utf8_whatever_the_locale_says():
     """The output is UTF-8; the locale must not corrupt what callers parse."""
     output = exec_utils.run(
