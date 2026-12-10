@@ -184,7 +184,6 @@ def test_generate_pending_merges_file_template():
             "camptocamp": "git@github.com:camptocamp/edi.git",
             "OCA": "git@github.com:OCA/edi.git",
         },
-        "target": "camptocamp merge-branch-1234-master",
         "merges": ["OCA 16.0"],
     }
     compare_dict(repo.merges_config(), expected)
@@ -212,7 +211,6 @@ def test_add_pending_pr_from_scratch():
             "OCA": f"git@github.com:OCA/{repo_name}.git",
             "camptocamp": f"git@github.com:camptocamp/{repo_name}.git",
         },
-        "target": "camptocamp merge-branch-1234-master",
     }
     compare_dict(repo.merges_config(), expected)
     # .gitmodules should now point to the company fork
@@ -414,7 +412,6 @@ def test_add_pending_odoo_pr_v1():
                 "camptocamp": "git@github.com:camptocamp/odoo.git",
                 "odoo": "git@github.com:odoo/odoo.git",
             },
-            "target": "camptocamp merge-branch-1234-master",
         },
     )
     # .gitmodules should now point to the company fork
@@ -435,7 +432,6 @@ def test_add_pending_odoo_pr_v1():
                 "camptocamp": "git@github.com:camptocamp/odoo.git",
                 "odoo": "git@github.com:odoo/odoo.git",
             },
-            "target": "camptocamp merge-branch-1234-master",
         },
     )
 
@@ -462,7 +458,6 @@ def test_add_pending_odoo_pr_v2():
                 "camptocamp": "git@github.com:camptocamp/odoo.git",
                 "odoo": "git@github.com:odoo/odoo.git",
             },
-            "target": "camptocamp merge-branch-1234-master",
         },
     )
     # attempt to add a pending pr
@@ -1298,7 +1293,6 @@ def test_add_pending_ocb_pull_request():
           remotes:
             camptocamp: git@github.com:camptocamp/ocb.git
             OCA: git@github.com:OCA/ocb.git
-          target: camptocamp merge-branch-1234-master
           merges:
           - OCA 14.0
           - OCA refs/pull/100/head

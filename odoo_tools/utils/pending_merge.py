@@ -279,7 +279,6 @@ class Repo:
         remote_upstream_url = self.ssh_url(upstream)
         remote_company_url = self.ssh_url()
         odoo_version = get_project_manifest_key("odoo_version")
-        default_target = f"merge-branch-{get_project_id()}-master"
         remotes = CommentedMap()
         remotes.insert(0, upstream, remote_upstream_url)
 
@@ -293,7 +292,6 @@ class Repo:
             remotes.insert(0, self.company_git_remote, remote_company_url)
         config = CommentedMap()
         config.insert(0, "remotes", remotes)
-        config.insert(1, "target", f"{self.company_git_remote} {default_target}")
 
         base_merge = f"{upstream} {odoo_version}"
         if self.template_version == 1:
@@ -639,10 +637,9 @@ class Repo:
     def run_aggregate(self, **kwargs):
         """Aggregate the pending merges using the git-aggregator CLI.
 
-        The aggregation happens on the local branch declared as ``target`` in
-        the merges file, which acts as a local scratch branch: pushing the
-        result to a permanent, dynamically named remote branch is handled
-        separately by :meth:`push_to_remote`.
+        The aggregation happens on a local scratch branch.
+        Pushing the result to a permanent, dynamically named remote branch is
+        handled separately by :meth:`push_to_remote`.
 
         Extra keyword arguments are passed through to :func:`run`.
         """
