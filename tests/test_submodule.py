@@ -109,9 +109,17 @@ def mocked_submodule_batch(*paths):
     ]
 
 
-def mocked_submodule_update(path):
-    """One submodule's own update -- the part that runs in parallel."""
-    return {"args": ["git", "submodule", "update", "--", path]}
+def mocked_submodule_update(*paths):
+    """Each submodule's own update -- the part that runs in parallel: reading
+    the commit the project records for it, and checking that out."""
+    return [
+        spec
+        for path in paths
+        for spec in (
+            {"args": ["git", "rev-parse", "--verify", "--quiet", f":{path}"]},
+            {"args": ["git", "submodule", "update", "--", path]},
+        )
+    ]
 
 
 def _invoke_update(project, mock_fn, args):
@@ -140,7 +148,7 @@ def test_update_only_touches_the_out_of_sync_ones(project):
         [
             MOCKED_GIT_SUBMODULE_STATUS,
             *mocked_submodule_batch(CLOSING),
-            mocked_submodule_update(CLOSING),
+            *mocked_submodule_update(CLOSING),
         ]
     )
     _invoke_update(project, mock_fn, [])
@@ -153,7 +161,7 @@ def test_update_submodule_path(project):
         [
             MOCKED_GIT_SUBMODULE_STATUS,
             *mocked_submodule_batch(CLOSING),
-            mocked_submodule_update(CLOSING),
+            *mocked_submodule_update(CLOSING),
         ]
     )
     _invoke_update(project, mock_fn, [CLOSING])
@@ -177,7 +185,7 @@ def test_update_force_skips_the_status_check(project):
     mock_fn = MockSubprocessRun(
         [
             *mocked_submodule_batch(*paths),
-            *(mocked_submodule_update(path) for path in paths),
+            *mocked_submodule_update(*paths),
         ]
     )
     _invoke_update(project, mock_fn, ["--force"])
@@ -387,15 +395,7 @@ def test_upgrade_no_pending_merges(project):
             {"args": lambda args: args[:3] == ["git", "submodule", "sync"]},
             {"args": lambda args: args[:3] == ["git", "submodule", "init"]},
             # submodule_update for account-closing
-            {
-                "args": [
-                    "git",
-                    "submodule",
-                    "update",
-                    "--",
-                    "odoo/external-src/account-closing",
-                ],
-            },
+            *mocked_submodule_update("odoo/external-src/account-closing"),
             # get_submodule_commit before (submodule_upgrade)
             {
                 "args": lambda args: (
@@ -416,15 +416,7 @@ def test_upgrade_no_pending_merges(project):
                 "stdout": commit_after.encode(),
             },
             # submodule_update for account-financial-reporting
-            {
-                "args": [
-                    "git",
-                    "submodule",
-                    "update",
-                    "--",
-                    "odoo/external-src/account-financial-reporting",
-                ],
-            },
+            *mocked_submodule_update("odoo/external-src/account-financial-reporting"),
             # get_submodule_commit before
             {
                 "args": lambda args: (
@@ -628,15 +620,7 @@ def test_upgrade_force_branch(project):
             {"args": lambda args: args[:3] == ["git", "submodule", "sync"]},
             {"args": lambda args: args[:3] == ["git", "submodule", "init"]},
             # submodule_update
-            {
-                "args": [
-                    "git",
-                    "submodule",
-                    "update",
-                    "--",
-                    "odoo/external-src/account-closing",
-                ],
-            },
+            *mocked_submodule_update("odoo/external-src/account-closing"),
             # get_submodule_commit before
             {
                 "args": lambda args: (
