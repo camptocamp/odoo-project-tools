@@ -10,8 +10,9 @@ from pathlib import Path
 
 import requests
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
+from ruamel.yaml.error import MarkedYAMLError
 
-from ..exceptions import PathNotFound
+from ..exceptions import InvalidMergesFile, PathNotFound
 from ..utils.misc import get_docker_image_commit_hashes
 from . import gh, git, ui
 from .config import config
@@ -213,8 +214,24 @@ class Repo:
         pr_patches = any("pull" in x for x in patches)
         return pr_refs or pr_patches
 
+    def load_merges_file(self):
+        """Return the whole merges file, parsed.
+
+        :raises InvalidMergesFile: if it does not parse, naming the line and
+            column where it breaks -- gitaggregate would only crash with a
+            traceback, saying neither.
+        """
+        try:
+            return yaml_load(self.abs_merges_path.read_text())
+        except MarkedYAMLError as exc:
+            where = ""
+            if mark := exc.problem_mark or exc.context_mark:
+                where = f":{mark.line + 1}:{mark.column + 1}"
+            problem = exc.problem or exc.context or "invalid YAML"
+            raise InvalidMergesFile(f"{self.merges_path}{where}: {problem}") from exc
+
     def merges_config(self):
-        data = yaml_load(self.abs_merges_path.read_text()) or {}
+        data = self.load_merges_file() or {}
         # FIXME: this should be relative
         # to the position of the pending merge folder
         repo_relpath = ".." / self.path
@@ -223,7 +240,7 @@ class Repo:
     def update_merges_config(self, config):
         # get former config if any
         if self.abs_merges_path.exists():
-            data = yaml_load(self.abs_merges_path.read_text())
+            data = self.load_merges_file()
         else:
             data = {}
         data[(".." / self.path).as_posix()] = config
@@ -645,7 +662,12 @@ class Repo:
         separately by :meth:`push_to_remote`.
 
         Extra keyword arguments are passed through to :func:`run`.
+
+        :raises InvalidMergesFile: if the merges file does not parse.
         """
+        # Before anything is touched: gitaggregate crashes on a file that
+        # doesn't parse without saying where.
+        self.load_merges_file()
         # The merges file keys are paths relative to the pending-merges
         # folder (e.g. ``../odoo/external-src/<name>``), and gitaggregate
         # resolves them against the process working directory.
