@@ -209,9 +209,9 @@ class Repo:
             return False
         config = self.merges_config()
         pr_refs = any("pull" in x for x in config.get("merges", []))
-        patches = config.get("shell_command_after", []) or []
-        pr_patches = any("pull" in x for x in patches)
-        return pr_refs or pr_patches
+        # a commit patch is a pending change too, not only a pull request patch
+        has_patches = bool(config.get("shell_command_after"))
+        return pr_refs or has_patches
 
     def merges_config(self):
         data = yaml_load(self.abs_merges_path.read_text()) or {}
@@ -688,6 +688,9 @@ class Repo:
             try:
                 info = gh.parse_github_url(url)
             except ValueError:
+                continue
+            # a commit patch (``.../commit/<sha>.patch``) has no pull request
+            if info["entity_type"] != "pull":
                 continue
             yield PendingPR(
                 _repo=self,
