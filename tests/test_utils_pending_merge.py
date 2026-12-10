@@ -1893,6 +1893,57 @@ def test_iter_pending_pull_requests(project):
     assert pr.is_enriched is False
 
 
+def test_iter_pending_pull_requests_skips_commit_patch(project):
+    name = "edi"
+    mock_pending_merge_repo_paths(
+        name,
+        tmpl=dedent(
+            """
+            ../{ext_src_rel_path}/{repo_name}:
+                remotes:
+                    camptocamp: git@github.com:camptocamp/{repo_name}.git
+                    {org_name}: git@github.com:{org_name}/{repo_name}.git
+                target: camptocamp merge-branch-{pid}-master
+                merges:
+                - {org_name} 14.0
+                - {org_name} refs/pull/774/head
+                shell_command_after:
+                - curl -fsSL https://github.com/camptocamp/edi/commit/6a1135efd907b1ae93ead21e967e9598793e2f7f.patch | git am -3
+                - curl -sSL https://github.com/OCA/edi/pull/999.patch | git am -3
+            """
+        ),
+    )
+    repo = Repo(name)
+    prs = list(repo._iter_pending_pull_requests())
+    assert len(prs) == 2
+    assert prs[0].pr == 774
+    assert prs[0].is_patch is False
+    assert prs[1].pr == 999
+    assert prs[1].is_patch is True
+
+
+def test_has_any_pr_left_with_commit_patch_only(project):
+    name = "edi"
+    mock_pending_merge_repo_paths(
+        name,
+        tmpl=dedent(
+            """
+            ../{ext_src_rel_path}/{repo_name}:
+                remotes:
+                    camptocamp: git@github.com:camptocamp/{repo_name}.git
+                    {org_name}: git@github.com:{org_name}/{repo_name}.git
+                target: camptocamp merge-branch-{pid}-master
+                merges:
+                - {org_name} 14.0
+                shell_command_after:
+                - curl -fsSL https://github.com/camptocamp/edi/commit/6a1135efd907b1ae93ead21e967e9598793e2f7f.patch | git am -3
+            """
+        ),
+    )
+    repo = Repo(name)
+    assert repo.has_any_pr_left() is True
+
+
 @pytest.mark.project_setup(proj_tmpl_ver=1)
 def test_iter_pending_pull_requests_with_mismatched_github_repo(project):
     """The submodule directory name and the GitHub repo name don't always match.
