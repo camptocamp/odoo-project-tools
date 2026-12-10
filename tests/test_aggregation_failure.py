@@ -1,6 +1,6 @@
 # Copyright 2026 Camptocamp SA
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl.html)
-"""Aggregations that fail.
+"""Aggregations that fail on a commit missing its prerequisites.
 
 These run the real ``gitaggregate`` on real repositories: an "upstream" one
 whose version branch holds a commit A adding a line and a commit B editing it,
@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from odoo_tools.exceptions import InvalidMergesFile
+from odoo_tools.utils import aggregation_failure as af
 from odoo_tools.utils import pending_merge as pm_utils
 
 from .common import init_test_repo
@@ -98,6 +99,177 @@ def assert_clean(repo):
         path = Path(git(repo, "rev-parse", "--git-path", name))
         path = path if path.is_absolute() else repo.abs_path / path
         assert not path.exists(), f"{name} left behind"
+
+
+# parse_failed_command
+
+
+def test_parse_failed_shell_command():
+    output = (
+        "\x1b[31m(ERROR)\x1b[0m src \x1b[0m /p/odoo/src> error calling "
+        "'git cherry-pick abc1234'\nTraceback..."
+    )
+    command = af.parse_failed_command(
+        output, ["git fetch up abc1234", "git cherry-pick abc1234"]
+    )
+    assert command == af.FailedCommand("shell", "git cherry-pick abc1234", 1)
+
+
+def test_parse_failed_merge():
+    output = (
+        "/p/odoo/src> error calling ('git', 'pull', '--ff', 'up', 'refs/pull/1/head')"
+    )
+    command = af.parse_failed_command(output)
+    assert command is not None
+    assert command.kind == "merge"
+    assert command.text == "git pull --ff up refs/pull/1/head"
+
+
+def test_parse_no_failed_command():
+    assert af.parse_failed_command("fatal: unable to access") is None
+
+
+# the diagnosis
+
+
+@pytest.mark.usefixtures("project")
+def test_cherry_pick_conflict_found_by_pickaxe(upstream):
+    repo = make_repo(
+        "edi-framework", upstream, ["# CVE fix", *cherry_pick_lines(upstream.b)]
+    )
+    with pytest.raises(af.AggregationConflict) as raised:
+        repo.run_aggregate()
+    conflict = raised.value
+    assert conflict.state == "cherry-pick"
+    assert conflict.sha == upstream.b
+    assert conflict.command is not None
+    assert conflict.command.text == f"git cherry-pick {upstream.b}"
+    assert conflict.files == ["mail.py"]
+    assert_clean(repo)
+    assert git(repo, "rev-parse", "HEAD") == upstream.base
+    assert [c.sha for c in conflict.candidates] == [upstream.a]
+    assert "adds" in conflict.candidates[0].reason
+    assert conflict.chain_ok is True
+    assert conflict.fixable
+
+
+@pytest.mark.usefixtures("project")
+def test_candidate_found_from_message_reference(tmp_path):
+    up = Upstream(tmp_path / "upstream")
+    up.write("mail.py", "def f(value):\n    return value  # A was here\n")
+    up.a = up.commit("[FIX] mail: A")
+    up.write("mail.py", "def f(value):\n    return value or ''  # A was here\n")
+    up.b = up.commit(f"[FIX] mail: B\n\nFollows up on revision {up.a[:12]}.")
+    repo = make_repo("edi-framework", up, cherry_pick_lines(up.b))
+    with pytest.raises(af.AggregationConflict) as raised:
+        repo.run_aggregate()
+    candidates = raised.value.candidates
+    assert [c.sha for c in candidates] == [up.a]
+    assert "referenced in the message" in candidates[0].reason
+
+
+@pytest.mark.usefixtures("project")
+def test_no_candidate(tmp_path):
+    up = Upstream(tmp_path / "upstream")
+    # X and Y live on a branch the version branch never got: nothing on it
+    # adds the line Y edits.
+    up.repo.git.checkout("-b", "elsewhere")
+    up.write("mail.py", "def f(value):\n    return value  # only elsewhere\n")
+    up.commit("X")
+    up.write("mail.py", "def f(value):\n    return value or ''  # only elsewhere\n")
+    y = up.commit("Y")
+    up.repo.git.checkout(VERSION)
+    repo = make_repo("edi-framework", up, cherry_pick_lines(y))
+    with pytest.raises(af.AggregationConflict) as raised:
+        repo.run_aggregate()
+    conflict = raised.value
+    assert conflict.candidates == []
+    assert conflict.chain_ok is None
+    assert not conflict.fixable
+    assert_clean(repo)
+
+
+@pytest.mark.usefixtures("project")
+def test_chain_still_failing(tmp_path, upstream):
+    # After B, a commit from a branch nobody merged: B gets its prerequisite,
+    # but the aggregation still stops on this one.
+    upstream.repo.git.checkout("-b", "elsewhere", upstream.base)
+    upstream.write("other.py", "x = 1  # only elsewhere\n")
+    upstream.commit("X")
+    upstream.write("other.py", "x = 2  # only elsewhere\n")
+    z = upstream.commit("Z")
+    upstream.repo.git.checkout(VERSION)
+    repo = make_repo(
+        "edi-framework",
+        upstream,
+        [*cherry_pick_lines(upstream.b), *cherry_pick_lines(z)],
+    )
+    with pytest.raises(af.AggregationConflict) as raised:
+        repo.run_aggregate()
+    conflict = raised.value
+    assert [c.sha for c in conflict.candidates] == [upstream.a]
+    assert conflict.chain_ok is False
+    assert conflict.chain_failed_at == f"git cherry-pick {z}"
+    assert not conflict.fixable
+
+
+@pytest.mark.usefixtures("project")
+def test_odoo_format_patch_line(upstream):
+    """odoo/src applies commits with ``git am``, writing the patch next to it."""
+    repo = pm_utils.Repo("odoo", path_check=False)
+    write_merges_file(repo, upstream, repo._get_pending_commit_lines("up", upstream.b))
+    with pytest.raises(af.AggregationConflict) as raised:
+        repo.run_aggregate()
+    conflict = raised.value
+    assert conflict.state == "am"
+    assert conflict.sha == upstream.b
+    assert conflict.subject == "[FIX] mail: stabilize L"
+    assert [c.sha for c in conflict.candidates] == [upstream.a]
+    assert conflict.chain_ok is True
+    assert_clean(repo)
+    # The chain test wrote its patches in a directory of its own.
+    assert sorted(p.name for p in (repo.abs_path.parent / "patches").iterdir()) == [
+        "0001-FIX-mail-stabilize-L.patch"
+    ]
+
+
+@pytest.mark.usefixtures("project")
+def test_pull_request_patch(tmp_path, upstream):
+    """A pull request applied as a patch: its 2nd commit needs A."""
+    upstream.repo.git.checkout("-b", "pr", upstream.a)
+    upstream.write("other.py", "x = 1\ny = 2\n")
+    upstream.commit("[ADD] other: y")
+    upstream.write(
+        "mail.py",
+        f"def f(value):\n{LINE_L.replace('value)', 'value, 1)')}\n    return value\n",
+    )
+    pr_commit = upstream.commit("[FIX] mail: pr change on L")
+    upstream.repo.git.checkout(VERSION)
+    mbox = tmp_path / "pr.mbox"
+    mbox.write_text(
+        upstream.repo.git.format_patch("--stdout", f"{upstream.a}..pr") + "\n"
+    )
+    patch_line = f"cat {mbox} | git am -3 --keep-non-patch"
+    repo = make_repo("edi-framework", upstream, [patch_line])
+    with pytest.raises(af.AggregationConflict) as raised:
+        repo.run_aggregate()
+    conflict = raised.value
+    assert conflict.state == "am"
+    assert conflict.sha == pr_commit
+    assert conflict.upstream is None
+    assert [c.sha for c in conflict.candidates] == [upstream.a]
+    assert conflict.chain_ok is True
+    # The prerequisite goes before the patch line, fetched from the base remote.
+    assert repo.prerequisite_lines(conflict) == repo._get_pending_commit_lines(
+        "up", upstream.a
+    )
+
+
+@pytest.mark.usefixtures("project")
+def test_fetch_failure_is_not_a_conflict(upstream):
+    repo = make_repo("edi-framework", upstream, ["git fetch up 0123456789abcdef"])
+    with pytest.raises(subprocess.CalledProcessError):
+        repo.run_aggregate()
 
 
 @pytest.mark.usefixtures("project")

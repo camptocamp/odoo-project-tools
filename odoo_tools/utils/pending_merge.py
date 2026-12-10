@@ -3,6 +3,7 @@
 
 import logging
 import re
+import subprocess
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -14,6 +15,7 @@ from ruamel.yaml.error import MarkedYAMLError
 
 from ..exceptions import InvalidMergesFile, PathNotFound
 from ..utils.misc import get_docker_image_commit_hashes
+from . import aggregation_failure as af
 from . import gh, git, ui
 from .config import config
 from .os_exec import run
@@ -653,7 +655,7 @@ class Repo:
             self.update_merges_config(conf)
 
     # aggregator API
-    def run_aggregate(self, **kwargs):
+    def run_aggregate(self, diagnose=True, **kwargs):
         """Aggregate the pending merges using the git-aggregator CLI.
 
         The aggregation happens on the local branch declared as ``target`` in
@@ -661,9 +663,20 @@ class Repo:
         result to a permanent, dynamically named remote branch is handled
         separately by :meth:`push_to_remote`.
 
+        When a command can't be applied -- a cherry-pick or a patch that
+        conflicts -- the operation it left in progress is aborted, and the
+        failure raised as an :class:`~.aggregation_failure.AggregationConflict`
+        saying what conflicted. With ``diagnose``, it also carries the commits
+        the failing one seems to need, and whether applying them first makes
+        the rest of the aggregation go through. Nothing here asks anything:
+        this may run in a task of :func:`~.ui.run_tasks`.
+
         Extra keyword arguments are passed through to :func:`run`.
 
         :raises InvalidMergesFile: if the merges file does not parse.
+        :raises AggregationConflict: if a command could not be applied.
+        :raises subprocess.CalledProcessError: if the aggregation failed for
+            another reason (a fetch, say).
         """
         # Before anything is touched: gitaggregate crashes on a file that
         # doesn't parse without saying where.
@@ -674,10 +687,88 @@ class Repo:
         kwargs.setdefault("cwd", self.pending_merge_abs_path)
         kwargs.setdefault("check", True)
         kwargs.setdefault("verbose", True)
-        run(
-            ["gitaggregate", "--config", str(self.abs_merges_path), "aggregate"],
-            **kwargs,
+        try:
+            run(
+                ["gitaggregate", "--config", str(self.abs_merges_path), "aggregate"],
+                **kwargs,
+            )
+        except subprocess.CalledProcessError as exc:
+            conflict = self._inspect_aggregation_failure(exc, diagnose=diagnose)
+            if conflict is None:
+                raise
+            raise conflict from exc
+
+    def _shell_commands(self) -> list[str]:
+        return list(self.merges_config().get("shell_command_after") or [])
+
+    def _inspect_aggregation_failure(self, exc, diagnose=True):
+        """Clean up after a failed aggregation, and diagnose the failure."""
+        shell_commands = self._shell_commands()
+        output = "\n".join(part for part in (exc.stdout, exc.stderr) if part)
+        conflict = af.inspect_failure(self.name, self.abs_path, output, shell_commands)
+        if conflict is None:
+            return None
+        conflict.repo = self
+        ui.echo(f"Aggregation stopped: {conflict}")
+        if not (diagnose and conflict.command and conflict.command.kind == "shell"):
+            return conflict
+        ui.echo("Looking for the commits it needs")
+        search_ref = self._fetch_search_ref(conflict)
+        if af.is_shallow(self.abs_path):
+            conflict.notes.append(
+                "the submodule history is shallow: older commits were not searched"
+            )
+        conflict.candidates = af.find_prerequisites(
+            self.abs_path, conflict, search_ref, exclude=af.shas_in(shell_commands)
         )
+        if conflict.candidates and conflict.command.index is not None:
+            ui.echo("Checking that the aggregation applies with them")
+            conflict.chain_ok, conflict.chain_failed_at = af.check_chain(
+                self.abs_path, conflict, shell_commands
+            )
+        return conflict
+
+    def _fetch_search_ref(self, conflict) -> str | None:
+        """Fetch the upstream branch the missing commits are searched on.
+
+        That is the branch of the base merge or, when the base is pinned to a
+        commit, the project's Odoo version branch on the same remote.
+        """
+        base = self.base_merge()
+        if not base:
+            conflict.notes.append(f"no base merge in {self.merges_path}")
+            return None
+        remote, ref = base
+        branch = ref
+        if PINNED_REF_RE.match(ref):
+            branch = get_project_manifest_key("odoo_version")
+        tracking = f"refs/remotes/{remote}/{branch}"
+        git.fetch_targeted(self.abs_path, remote, f"+refs/heads/{branch}:{tracking}")
+        if not af.resolve_commit(self.abs_path, tracking):
+            conflict.notes.append(
+                f"could not fetch {remote} {branch}: only the commits named in"
+                " the commit message were looked for"
+            )
+            return None
+        return tracking
+
+    def prerequisite_lines(self, conflict) -> list[str]:
+        """Return the merges file lines that would apply the candidates."""
+        upstream = conflict.upstream
+        if upstream is None:
+            # No ``git fetch <remote> <sha>`` line before the failing command
+            # (a patch): the candidates come from the base's upstream.
+            base = self.base_merge()
+            if base is None:
+                return []
+            upstream = base[0]
+        existing = set(self._shell_commands())
+        lines = []
+        for candidate in conflict.candidates:
+            for line in self._get_pending_commit_lines(upstream, candidate.sha):
+                if line not in existing and line not in lines:
+                    lines.append(line)
+        return lines
 
     def _iter_pending_pull_requests(self) -> Iterator[PendingPR]:
         merges_config = self.merges_config()
