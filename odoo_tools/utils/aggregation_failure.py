@@ -466,5 +466,62 @@ def check_chain(repo_path, conflict: AggregationConflict, shell_commands=()):
             _git(repo_path, "worktree", "prune", check=False)
 
 
+def insertion_index(conflict: AggregationConflict, shell_commands) -> int:
+    """Where the candidates go: before the failing command, and its fetch."""
+    shell_commands = list(shell_commands)
+    assert conflict.command and conflict.command.index is not None
+    index = conflict.command.index
+    if index and conflict.sha:
+        previous = shell_commands[index - 1].split()
+        if previous[:2] == ["git", "fetch"] and any(
+            conflict.sha.startswith(p) for p in previous[3:]
+        ):
+            index -= 1
+    return index
+
+
+def report_lines(conflict: AggregationConflict, merges_path, lines_to_insert=()):
+    """Return the report of a conflict, as plain text lines."""
+    out = [f"✗ {conflict}"]
+    if conflict.command:
+        out.append(f"  Failing line ({merges_path}): {conflict.command.text}")
+    if conflict.files:
+        out.append(f"  Conflicting files: {', '.join(conflict.files)}")
+    if conflict.diff:
+        out.extend(f"    {line}" for line in conflict.diff.splitlines())
+    for note in conflict.notes:
+        out.append(f"  Note: {note}")
+    if conflict.candidates:
+        out.append("  Missing commits found:")
+        out.extend(
+            f"    {c.sha[:12]} {c.subject}  ({c.reason})" for c in conflict.candidates
+        )
+        if conflict.chain_ok:
+            out.append(
+                "  Chain test: the rest of the aggregation applies on top of them."
+            )
+        elif conflict.chain_ok is False:
+            out.append(f"  Chain test: still fails, at {conflict.chain_failed_at}.")
+    elif conflict.command and conflict.command.kind == "shell":
+        out.append("  No missing commit found.")
+    if lines_to_insert:
+        out.append(f"  Lines to insert in {merges_path}:")
+        out.extend(f"    {line}" for line in lines_to_insert)
+    return out
+
+
+def push_hint_lines(repo_path, merges_path, target_branch=None):
+    """What to do when the conflict is fixed by hand."""
+    command = f"otools-submodule push {repo_path}"
+    if target_branch:
+        command += f" --target-branch {target_branch}"
+    return [
+        "  Once fixed by hand in the submodule, push it with:",
+        f"    {command}",
+        f"  {merges_path} is unchanged: the next aggregation will fail again"
+        " until it is fixed.",
+    ]
+
+
 def is_shallow(repo_path) -> bool:
     return _git(repo_path, "rev-parse", "--is-shallow-repository") == "true"

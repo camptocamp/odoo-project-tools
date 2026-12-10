@@ -292,9 +292,7 @@ def test_sync_remote_with_pending_merges(project):
             submodule.pm_utils, "get_new_remote_url", return_value=new_remote_url
         ),
         mock.patch.object(submodule.ui, "ask_confirmation", return_value=True),
-        mock.patch.object(
-            submodule.pm_utils.Repo, "rebuild_consolidation_branch"
-        ) as mock_rebuild,
+        mock.patch.object(submodule.pm_utils, "aggregate_and_push") as mock_rebuild,
     ):
         result = project.invoke(
             submodule.sync_remote,
@@ -303,7 +301,8 @@ def test_sync_remote_with_pending_merges(project):
         )
     assert result.exit_code == 0
     mock_fn.assert_completed_calls()
-    mock_rebuild.assert_called_once_with(push=True)
+    mock_rebuild.assert_called_once_with(mock.ANY, push=True)
+    assert mock_rebuild.call_args.args[0].name == "some-repo"
 
 
 @with_submodules

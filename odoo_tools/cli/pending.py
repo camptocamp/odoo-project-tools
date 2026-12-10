@@ -13,6 +13,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
+from ..utils import aggregation_failure as af
 from ..utils import gh, ui
 from ..utils import pending_merge as pm_utils
 from ..utils.click import (
@@ -186,13 +187,31 @@ def _aggregate_repos(repos, push=True, target_branch=None, jobs=DEFAULT_MAX_WORK
     # Keyed by name, which is also what's worth reading on the display: a name
     # determines a submodule path, and _resolve_repos() returns each path once.
     tasks = {repo.name: make_task(repo) for repo in repos}
-    ui.run_tasks(
+    results = ui.run_tasks(
         tasks,
         max_workers=jobs,
         console=console,
         title="Aggregating submodules",
-        exit_on_failure=True,
     )
+    exit_on_aggregation_failures(results, push=push, target_branch=target_branch)
+
+
+def exit_on_aggregation_failures(results, push=True, target_branch=None):
+    """Deal with the repos that failed to aggregate, once the display is done.
+
+    The conflicts are reported, and fixed where the user agrees to (see
+    :func:`~odoo_tools.utils.pending_merge.handle_aggregation_conflicts`): that
+    asks questions, so it can only happen after :func:`ui.run_tasks`.
+
+    :raises click.exceptions.Exit: if any repo is left failing.
+    """
+    failures = [result.error for result in results if not result.ok]
+    conflicts = [e for e in failures if isinstance(e, af.AggregationConflict)]
+    unresolved = pm_utils.handle_aggregation_conflicts(
+        conflicts, push=push, target_branch=target_branch
+    )
+    if unresolved or len(conflicts) < len(failures):
+        raise click.exceptions.Exit(1)
 
 
 @cli.command(name="clean")

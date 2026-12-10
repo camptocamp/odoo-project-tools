@@ -9,9 +9,11 @@ and a project whose pending merges are pinned before A and cherry-pick B.
 
 import subprocess
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
+from odoo_tools.cli import pending
 from odoo_tools.exceptions import InvalidMergesFile
 from odoo_tools.utils import aggregation_failure as af
 from odoo_tools.utils import pending_merge as pm_utils
@@ -283,3 +285,67 @@ def test_invalid_merges_file(upstream):
         repo.run_aggregate()
     assert str(raised.value).startswith("pending-merges.d/edi-framework.yml:")
     assert ":9:" in str(raised.value)
+
+
+# fixing it
+
+
+@pytest.mark.usefixtures("project")
+def test_handle_conflict_inserts_and_aggregates(upstream):
+    repo = make_repo(
+        "edi-framework", upstream, ["# CVE fix", *cherry_pick_lines(upstream.b)]
+    )
+    with pytest.raises(af.AggregationConflict) as raised:
+        repo.run_aggregate()
+    with mock.patch.object(pm_utils.ui, "ask_confirmation", return_value=True):
+        unresolved = pm_utils.handle_aggregation_conflicts(
+            [raised.value], push=False, interactive=True
+        )
+    assert unresolved == []
+    commands = repo.merges_config()["shell_command_after"]
+    assert list(commands) == [
+        *repo._get_pending_commit_lines("up", upstream.a),
+        *cherry_pick_lines(upstream.b),
+    ]
+    text = repo.abs_merges_path.read_text()
+    # The new lines come with their own comment; the CVE one stays with B.
+    assert text.index("# prerequisite of") < text.index(f"git fetch up {upstream.a}")
+    assert text.index("# CVE fix") > text.index(f"git fetch up {upstream.a}")
+    assert text.index("# CVE fix") < text.index(f"git fetch up {upstream.b}")
+    # And the aggregation went through: B is applied.
+    assert "value or ''" in (repo.abs_path / "mail.py").read_text()
+
+
+@pytest.mark.usefixtures("project")
+def test_handle_conflict_declined(upstream, capsys):
+    repo = make_repo("edi-framework", upstream, cherry_pick_lines(upstream.b))
+    before = repo.abs_merges_path.read_text()
+    with pytest.raises(af.AggregationConflict) as raised:
+        repo.run_aggregate()
+    with mock.patch.object(pm_utils.ui, "ask_confirmation", return_value=False):
+        unresolved = pm_utils.handle_aggregation_conflicts(
+            [raised.value], push=False, target_branch="merge-branch-x", interactive=True
+        )
+    assert unresolved == [raised.value]
+    assert repo.abs_merges_path.read_text() == before
+    output = capsys.readouterr().out
+    assert "otools-submodule push odoo/external-src/edi-framework" in output
+    assert "--target-branch merge-branch-x" in output
+    assert "the next aggregation will fail again" in output
+
+
+@pytest.mark.usefixtures("project")
+def test_aggregate_command_reports_and_exits(project, upstream):
+    """Without a terminal, the fix is reported, not applied; the other repo
+    still aggregates."""
+    failing = make_repo("edi-framework", upstream, cherry_pick_lines(upstream.b))
+    fine = make_repo("server-tools", upstream, cherry_pick_lines(upstream.a))
+    result = project.invoke(
+        pending.aggregate,
+        ["edi-framework", "server-tools", "--no-push"],
+    )
+    assert result.exit_code == 1, result.output
+    assert f"cannot apply {upstream.b[:12]}" in result.output
+    assert f"- git fetch up {upstream.a}" in result.output
+    assert git(fine, "rev-parse", "HEAD") != upstream.base
+    assert_clean(failing)
