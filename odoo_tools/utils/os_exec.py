@@ -326,6 +326,44 @@ def run(cmd, check=False, with_env=None, verbose=False, cwd=None, quiet=False):
     return result.stdout.strip()
 
 
+def run_binary(
+    cmd: Sequence[str], input: bytes, *, cwd: str | Path | None = None
+) -> bytes:
+    """Run a command fed ``input`` on stdin, and return its stdout, as bytes.
+
+    For what :class:`Command` cannot carry: binary data both ways, such as a
+    git pack piped from one repository into another. The command is quiet,
+    its output being nothing to show anyone, but it is registered like any
+    other, so that an interrupt still takes it down: see
+    :func:`terminate_running_processes`.
+
+    :raises subprocess.CalledProcessError: on a non-zero exit code, with what
+        the command wrote to stderr.
+    """
+    command = Command(cmd, cwd=cwd)
+    process = subprocess.Popen(
+        command.argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=command._environment(),
+        cwd=cwd,
+        # Own process group, as in :meth:`Command._spawn`.
+        start_new_session=True,
+    )
+    with _tracked(process):
+        try:
+            stdout, stderr = process.communicate(input)
+        except BaseException:
+            kill_process_trees([process])
+            raise
+    if process.returncode:
+        raise subprocess.CalledProcessError(
+            process.returncode, command.argv, stdout, stderr
+        )
+    return stdout
+
+
 def _signal_tree(process: subprocess.Popen, process_group, signal_number: int):
     """Signal a process group, or the command alone if it never got one."""
     if process_group is not None:
