@@ -212,6 +212,33 @@ def append_seq_item_with_comments(seq, value, comment=None, comment_indent=""):
     _rebuild_seq_comments(seq, eol, above)
 
 
+def insert_seq_items_with_comments(seq, index, values, comment=None, comment_indent=""):
+    """Insert ``values`` before the item at ``index`` of a ruamel
+    ``CommentedSeq``, keeping every existing item's comments anchored to it.
+
+    The block comment printed above the item at ``index`` stays above that
+    item, below the inserted values: it describes that item (typically the
+    commit the inserted ones are prerequisites of). ``comment`` is an optional
+    list of plain text lines (no ``#``) printed above the first inserted value,
+    aligned with ``comment_indent`` (see :func:`sequence_item_indent`).
+
+    A plain ``seq.insert`` shifts the items but not ruamel's comment slots,
+    which are keyed by index (see :func:`_normalize_seq_comments`).
+    """
+    if not 0 <= index <= len(seq):
+        raise IndexError(f"cannot insert at {index} in a list of {len(seq)}")
+    eol, above = _normalize_seq_comments(seq)
+    for offset, value in enumerate(values):
+        seq.insert(index + offset, value)
+        eol.insert(index + offset, None)
+        above.insert(index + offset, None)
+    if comment:
+        above[index] = "".join(
+            f"{comment_indent}# {line.replace(chr(10), ' ')}\n" for line in comment
+        )
+    _rebuild_seq_comments(seq, eol, above)
+
+
 def update_yml_file(path, new_data, main_key=None):
     yml_path = Path(path)
     data = yaml_load(yml_path.read_text()) or {}
