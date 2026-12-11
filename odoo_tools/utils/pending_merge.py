@@ -3,16 +3,21 @@
 
 import logging
 import re
+import subprocess
+import sys
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import click
 import requests
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
+from ruamel.yaml.error import MarkedYAMLError
 
-from ..exceptions import PathNotFound
+from ..exceptions import InvalidMergesFile, PathNotFound
 from ..utils.misc import get_docker_image_commit_hashes
+from . import aggregation_failure as af
 from . import gh, git, ui
 from .config import config
 from .os_exec import run
@@ -20,6 +25,7 @@ from .path import build_path
 from .proj import get_project_id, get_project_manifest_key
 from .yaml import (
     append_seq_item_with_comments,
+    insert_seq_items_with_comments,
     remove_seq_item_with_comments,
     sequence_item_indent,
     yaml_dump,
@@ -213,8 +219,24 @@ class Repo:
         has_patches = bool(config.get("shell_command_after"))
         return pr_refs or has_patches
 
+    def load_merges_file(self):
+        """Return the whole merges file, parsed.
+
+        :raises InvalidMergesFile: if it does not parse, naming the line and
+            column where it breaks -- gitaggregate would only crash with a
+            traceback, saying neither.
+        """
+        try:
+            return yaml_load(self.abs_merges_path.read_text())
+        except MarkedYAMLError as exc:
+            where = ""
+            if mark := exc.problem_mark or exc.context_mark:
+                where = f":{mark.line + 1}:{mark.column + 1}"
+            problem = exc.problem or exc.context or "invalid YAML"
+            raise InvalidMergesFile(f"{self.merges_path}{where}: {problem}") from exc
+
     def merges_config(self):
-        data = yaml_load(self.abs_merges_path.read_text()) or {}
+        data = self.load_merges_file() or {}
         # FIXME: this should be relative
         # to the position of the pending merge folder
         repo_relpath = ".." / self.path
@@ -223,7 +245,7 @@ class Repo:
     def update_merges_config(self, config):
         # get former config if any
         if self.abs_merges_path.exists():
-            data = yaml_load(self.abs_merges_path.read_text())
+            data = self.load_merges_file()
         else:
             data = {}
         data[(".." / self.path).as_posix()] = config
@@ -634,25 +656,142 @@ class Repo:
             self.update_merges_config(conf)
 
     # aggregator API
-    def run_aggregate(self, **kwargs):
+    def run_aggregate(self, diagnose=True, **kwargs):
         """Aggregate the pending merges using the git-aggregator CLI.
 
         The aggregation happens on a local scratch branch.
         Pushing the result to a permanent, dynamically named remote branch is
         handled separately by :meth:`push_to_remote`.
 
+        When a command can't be applied -- a cherry-pick or a patch that
+        conflicts -- the operation it left in progress is aborted, and the
+        failure raised as an :class:`~.aggregation_failure.AggregationConflict`
+        saying what conflicted. With ``diagnose``, it also carries the commits
+        the failing one seems to need, and whether applying them first makes
+        the rest of the aggregation go through. Nothing here asks anything:
+        this may run in a task of :func:`~.ui.run_tasks`; see
+        :func:`handle_aggregation_conflicts` for what to do with it.
+
         Extra keyword arguments are passed through to :func:`run`.
+
+        :raises InvalidMergesFile: if the merges file does not parse.
+        :raises AggregationConflict: if a command could not be applied.
+        :raises subprocess.CalledProcessError: if the aggregation failed for
+            another reason (a fetch, say).
         """
+        # Before anything is touched: gitaggregate crashes on a file that
+        # doesn't parse without saying where.
+        self.load_merges_file()
         # The merges file keys are paths relative to the pending-merges
         # folder (e.g. ``../odoo/external-src/<name>``), and gitaggregate
         # resolves them against the process working directory.
         kwargs.setdefault("cwd", self.pending_merge_abs_path)
         kwargs.setdefault("check", True)
         kwargs.setdefault("verbose", True)
-        run(
-            ["gitaggregate", "--config", str(self.abs_merges_path), "aggregate"],
-            **kwargs,
+        try:
+            run(
+                ["gitaggregate", "--config", str(self.abs_merges_path), "aggregate"],
+                **kwargs,
+            )
+        except subprocess.CalledProcessError as exc:
+            conflict = self._inspect_aggregation_failure(exc, diagnose=diagnose)
+            if conflict is None:
+                raise
+            raise conflict from exc
+
+    def _shell_commands(self) -> list[str]:
+        return list(self.merges_config().get("shell_command_after") or [])
+
+    def _inspect_aggregation_failure(self, exc, diagnose=True):
+        """Clean up after a failed aggregation, and diagnose the failure."""
+        shell_commands = self._shell_commands()
+        output = "\n".join(part for part in (exc.stdout, exc.stderr) if part)
+        conflict = af.inspect_failure(self.name, self.abs_path, output, shell_commands)
+        if conflict is None:
+            return None
+        conflict.repo = self
+        ui.echo(f"Aggregation stopped: {conflict}")
+        if not (diagnose and conflict.command and conflict.command.kind == "shell"):
+            return conflict
+        ui.echo("Looking for the commits it needs")
+        search_ref = self._fetch_search_ref(conflict)
+        if af.is_shallow(self.abs_path):
+            conflict.notes.append(
+                "the submodule history is shallow: older commits were not searched"
+            )
+        conflict.candidates = af.find_prerequisites(
+            self.abs_path, conflict, search_ref, exclude=af.shas_in(shell_commands)
         )
+        lines = self.prerequisite_lines(conflict) if conflict.candidates else []
+        if lines and conflict.command.index is not None:
+            ui.echo("Checking that the aggregation applies with them")
+            conflict.chain_ok, conflict.chain_failed_at = af.check_chain(
+                self.abs_path, conflict, shell_commands, lines
+            )
+        return conflict
+
+    def _fetch_search_ref(self, conflict) -> str | None:
+        """Fetch the upstream branch the missing commits are searched on.
+
+        That is the branch of the base merge or, when the base is pinned to a
+        commit, the project's Odoo version branch on the same remote.
+        """
+        base = self.base_merge()
+        if not base:
+            conflict.notes.append(f"no base merge in {self.merges_path}")
+            return None
+        remote, ref = base
+        branch = ref
+        if PINNED_REF_RE.match(ref):
+            branch = get_project_manifest_key("odoo_version")
+        tracking = f"refs/remotes/{remote}/{branch}"
+        git.fetch_targeted(self.abs_path, remote, f"+refs/heads/{branch}:{tracking}")
+        if not af.resolve_commit(self.abs_path, tracking):
+            conflict.notes.append(
+                f"could not fetch {remote} {branch}: only the commits named in"
+                " the commit message were looked for"
+            )
+            return None
+        return tracking
+
+    def prerequisite_lines(self, conflict) -> list[str]:
+        """Return the merges file lines that would apply the candidates."""
+        upstream = conflict.upstream
+        if upstream is None:
+            # No ``git fetch <remote> <sha>`` line before the failing command
+            # (a patch): the candidates come from the base's upstream.
+            base = self.base_merge()
+            if base is None:
+                return []
+            upstream = base[0]
+        existing = set(self._shell_commands())
+        lines = []
+        for candidate in conflict.candidates:
+            for line in self._get_pending_commit_lines(upstream, candidate.sha):
+                if line not in existing and line not in lines:
+                    lines.append(line)
+        return lines
+
+    def insert_prerequisites(self, conflict) -> list[str]:
+        """Insert the candidates of ``conflict`` before the failing command.
+
+        :returns: the lines inserted.
+        """
+        with _merges_file_lock:
+            lines = self.prerequisite_lines(conflict)
+            conf = self.merges_config()
+            commands = conf["shell_command_after"]
+            insert_seq_items_with_comments(
+                commands,
+                af.insertion_index(conflict, list(commands)),
+                lines,
+                comment=[
+                    f"prerequisite of {(conflict.sha or '')[:12]} (added by otools)"
+                ],
+                comment_indent=sequence_item_indent(),
+            )
+            self.update_merges_config(conf)
+        return lines
 
     def _iter_pending_pull_requests(self) -> Iterator[PendingPR]:
         merges_config = self.merges_config()
@@ -777,6 +916,86 @@ class Repo:
             self.push_to_remote(target_branch=target_branch)
 
 
+def handle_aggregation_conflicts(
+    conflicts, push=False, target_branch=None, interactive=None
+):
+    """Report aggregation conflicts, and offer to fix the ones that can be.
+
+    A conflict is fixable when commits were found that make the rest of the
+    aggregation apply: the user is asked whether to insert them in the merges
+    file, before the failing command, and to aggregate (and push) again. For the
+    others, the report says how to push a submodule fixed by hand.
+
+    To be called outside of :func:`~.ui.run_tasks`: it asks questions.
+
+    :param interactive: whether to ask; by default when there is a terminal to
+        ask on. Without one, the lines to insert are only reported.
+    :returns: the conflicts left unresolved.
+    """
+    if interactive is None:
+        interactive = sys.stdin.isatty()
+    unresolved = []
+    for conflict in conflicts:
+        repo = conflict.repo
+        preview = []
+        if conflict.fixable:
+            sha = (conflict.sha or "")[:12]
+            preview = [f"# prerequisite of {sha} (added by otools)"] + [
+                f"- {line}" for line in repo.prerequisite_lines(conflict)
+            ]
+        ui.echo("")
+        for line in af.report_lines(conflict, repo.merges_path, preview):
+            ui.echo(line)
+        if preview and interactive:
+            if ui.ask_confirmation(
+                f"Insert these lines in {repo.merges_path} and aggregate"
+                f" {repo.name} again?"
+            ):
+                if _apply_prerequisites(repo, conflict, push, target_branch):
+                    continue
+                unresolved.append(conflict)
+                continue
+        if preview and not interactive:
+            ui.echo("  Run the command in a terminal to be offered to insert them.")
+        for line in af.push_hint_lines(repo.path, repo.merges_path, target_branch):
+            ui.echo(line)
+        unresolved.append(conflict)
+    return unresolved
+
+
+def _apply_prerequisites(repo, conflict, push, target_branch) -> bool:
+    lines = repo.insert_prerequisites(conflict)
+    ui.echo(f"📋 {len(lines)} line(s) added to {repo.merges_path}")
+    try:
+        repo.run_aggregate(diagnose=False)
+        if push:
+            repo.push_to_remote(target_branch=target_branch)
+    except (af.AggregationConflict, subprocess.CalledProcessError) as exc:
+        ui.echo(f"✗ {repo.name} still fails to aggregate: {exc}")
+        return False
+    ui.echo(f"✓ {repo.name} aggregated" + (" and pushed" if push else ""))
+    return True
+
+
+def aggregate_and_push(repo, push=True, target_branch=None):
+    """Aggregate ``repo`` and push it, handling a conflict on the way.
+
+    For a single repo, outside of :func:`~.ui.run_tasks`.
+
+    :raises click.exceptions.Exit: if the aggregation could not be fixed.
+    """
+    try:
+        repo.run_aggregate()
+    except af.AggregationConflict as conflict:
+        if handle_aggregation_conflicts(
+            [conflict], push=push, target_branch=target_branch
+        ):
+            raise click.exceptions.Exit(1) from conflict
+        return
+    if push:
+        repo.push_to_remote(target_branch=target_branch)
+
+
 def add_pending(entity_url, aggregate=True, patch=None, push=True):
     """Add a pending merge using the given entity url.
 
@@ -817,9 +1036,7 @@ def add_pending(entity_url, aggregate=True, patch=None, push=True):
     elif entity_type in ("commit", "tree"):
         repo.add_pending_commit(upstream, entity_id)
     if aggregate:
-        repo.run_aggregate()
-        if push:
-            repo.push_to_remote()
+        aggregate_and_push(repo, push=push)
     return repo
 
 
@@ -847,9 +1064,7 @@ def remove_pending(entity_url, aggregate=True, push=True):
     if not repo.has_any_pr_left():
         repo._handle_empty_merges_file()
     elif aggregate:
-        repo.run_aggregate()
-        if push:
-            repo.push_to_remote()
+        aggregate_and_push(repo, push=push)
     return repo
 
 

@@ -2,6 +2,7 @@
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl.html)
 
 
+from click.exceptions import ClickException
 from click.exceptions import Exit as _Exit
 
 
@@ -15,6 +16,15 @@ class ProjectRootFolderNotFound(Exception):
 
 class ProjectConfigException(Exception):
     pass
+
+
+class InvalidMergesFile(ClickException):
+    """A pending-merges file that does not parse.
+
+    A ``ClickException``, so that a command reports it as one line rather than
+    a traceback, and a task of :func:`~odoo_tools.utils.ui.run_tasks` shows the
+    same line on its row.
+    """
 
 
 class Exit(_Exit):

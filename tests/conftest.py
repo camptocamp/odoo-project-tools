@@ -94,3 +94,21 @@ def no_gh_cli(monkeypatch):
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.setattr(gh, "has_exec", lambda name: False)
     gh.get_token.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def isolated_git(monkeypatch, tmp_path_factory):
+    """Run git the same way on every machine, CI included.
+
+    The developer's global and system git configuration is left out (so an
+    identity, signing or hooks set there can't make a test pass or fail), and
+    a fixed identity is given, for the commits made in repositories that
+    don't set one -- such as the clones gitaggregate makes.
+    """
+    global_config = tmp_path_factory.getbasetemp() / "gitconfig"
+    global_config.touch()
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Test")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "test@test.com")

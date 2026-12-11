@@ -10,6 +10,7 @@ from ruamel.yaml import YAML
 
 from odoo_tools.utils.yaml import (
     append_seq_item_with_comments,
+    insert_seq_items_with_comments,
     remove_seq_item_with_comments,
     sequence_item_indent,
     update_yml_file,
@@ -346,6 +347,60 @@ class TestRemoveSeqItemWithComments:
             """
         )
         assert result == expected
+
+
+class TestInsertSeqItemsWithComments:
+    @staticmethod
+    def _roundtrip(src, index, values, comment=None):
+        """Load ``src``, insert ``values`` at ``index`` of its top-level
+        ``items`` sequence and return the re-dumped document."""
+        loader = YAML()
+        data = loader.load(src)
+        insert_seq_items_with_comments(data["items"], index, values, comment=comment)
+        buf = io.StringIO()
+        loader.dump(data, buf)
+        return buf.getvalue()
+
+    def test_insert_keeps_the_block_comment_with_its_item(self):
+        """The comment above the item at ``index`` describes that item: it
+        stays above it, below the inserted values and their own comment."""
+        src = dedent(
+            """\
+            items:
+            - a  # inline a
+            # comment for b
+            - b
+            """
+        )
+        result = self._roundtrip(src, 1, ["x", "y"], comment=["needed by b"])
+        expected = dedent(
+            """\
+            items:
+            - a  # inline a
+            # needed by b
+            - x
+            - y
+            # comment for b
+            - b
+            """
+        )
+        assert result == expected
+
+    def test_insert_at_the_start_and_at_the_end(self):
+        src = dedent(
+            """\
+            items:
+            - a
+            """
+        )
+        assert self._roundtrip(src, 0, ["x"]) == "items:\n- x\n- a\n"
+        assert self._roundtrip(src, 1, ["x"]) == "items:\n- a\n- x\n"
+
+    def test_insert_out_of_range(self):
+        loader = YAML()
+        data = loader.load("items:\n- a\n")
+        with pytest.raises(IndexError):
+            insert_seq_items_with_comments(data["items"], 2, ["x"])
 
 
 class TestAppendSeqItemWithComments:
