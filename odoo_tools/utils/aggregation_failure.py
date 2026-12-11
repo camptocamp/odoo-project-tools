@@ -295,7 +295,11 @@ def find_prerequisites(
       ``git log -S`` between HEAD and ``search_ref``.
 
     Commits already in HEAD, or already among the pending commits
-    (``exclude``), are left out.
+    (``exclude``), are left out. So are the commits a message points at that
+    are not on ``search_ref``: typically the same fix on another branch
+    (another Odoo version), which would not apply on this one; its
+    counterpart on ``search_ref`` is found through its lines. They are listed
+    in the conflict's notes.
 
     :returns: the candidates, oldest first.
     """
@@ -314,6 +318,15 @@ def find_prerequisites(
                 continue
             if conflict.head and is_ancestor(repo_path, sha, conflict.head):
                 continue
+            if search_ref and not is_ancestor(repo_path, sha, search_ref):
+                # Only a message reference can be off the branch: the lines
+                # are searched on it.
+                excluded.add(sha)
+                conflict.notes.append(
+                    f"{sha[:12]} ({_subject(repo_path, sha)}), named in a commit"
+                    f" message, is not on {_branch_name(search_ref)}: left out"
+                )
+                continue
             found[sha] = Candidate(sha, _subject(repo_path, sha), reason)
             if depth + 1 < MAX_DEPTH:
                 queue.append(
@@ -328,6 +341,11 @@ def find_prerequisites(
     return _sorted_oldest_first(
         repo_path, list(found.values()), search_ref, conflict.head
     )
+
+
+def _branch_name(ref) -> str:
+    """``refs/remotes/odoo/16.0`` → ``odoo/16.0``."""
+    return ref.removeprefix("refs/remotes/")
 
 
 def _subject(repo_path, sha) -> str:

@@ -188,6 +188,32 @@ def test_candidate_found_from_message_reference(tmp_path):
 
 
 @pytest.mark.usefixtures("project")
+def test_message_reference_off_the_branch_is_left_out(tmp_path):
+    """B names the fix as made on another branch (as Odoo's forward-ports
+    do): that commit is left out, and its counterpart on the version branch
+    is found through the line it adds."""
+    up = Upstream(tmp_path / "upstream")
+    up.repo.git.checkout("-b", "other-version")
+    up.write("mail.py", f"def f(value):\n{LINE_L}\n    return value  # other\n")
+    elsewhere = up.commit("[FIX] mail: add L (other version)")
+    up.repo.git.checkout(VERSION)
+    up.write("mail.py", f"def f(value):\n{LINE_L}\n    return value\n")
+    up.a = up.commit("[FIX] mail: add L")
+    up.write("mail.py", "def f(value):\n    normalized = normalize(value or '')\n")
+    up.b = up.commit(f"[FIX] mail: B\n\nFollows up on revision {elsewhere}.")
+    repo = make_repo("edi-framework", up, cherry_pick_lines(up.b))
+    with pytest.raises(af.AggregationConflict) as raised:
+        repo.run_aggregate()
+    conflict = raised.value
+    assert [c.sha for c in conflict.candidates] == [up.a]
+    assert conflict.chain_ok is True
+    assert any(
+        note.startswith(elsewhere[:12]) and f"not on up/{VERSION}" in note
+        for note in conflict.notes
+    )
+
+
+@pytest.mark.usefixtures("project")
 def test_no_candidate(tmp_path):
     up = Upstream(tmp_path / "upstream")
     # X and Y live on a branch the version branch never got: nothing on it
