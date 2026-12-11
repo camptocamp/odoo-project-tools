@@ -156,6 +156,23 @@ def test_cherry_pick_conflict_found_by_pickaxe(upstream):
 
 
 @pytest.mark.usefixtures("project")
+def test_chain_test_needs_no_git_identity(upstream, monkeypatch):
+    """The chain test commits in a clone that has no identity of its own: it
+    must not depend on the user having one, as on a CI runner."""
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.delenv(f"GIT_{role}_NAME")
+        monkeypatch.delenv(f"GIT_{role}_EMAIL")
+    # No guessing one from the user and host names either.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.useConfigOnly")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    repo = make_repo("edi-framework", upstream, cherry_pick_lines(upstream.b))
+    with pytest.raises(af.AggregationConflict) as raised:
+        repo.run_aggregate()
+    assert raised.value.chain_ok is True
+
+
+@pytest.mark.usefixtures("project")
 def test_candidate_found_from_message_reference(tmp_path):
     up = Upstream(tmp_path / "upstream")
     up.write("mail.py", "def f(value):\n    return value  # A was here\n")

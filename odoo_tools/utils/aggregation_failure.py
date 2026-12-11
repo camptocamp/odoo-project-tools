@@ -159,8 +159,8 @@ def _git(repo_path, *args, check=True) -> str:
     return run(["git", "-C", str(repo_path), *args], check=check, quiet=True)
 
 
-def _git_ok(repo_path, *args) -> bool:
-    result = Command(["git", "-C", str(repo_path), *args]).run(quiet=True)
+def _git_ok(repo_path, *args, env=None) -> bool:
+    result = Command(["git", "-C", str(repo_path), *args], env=env).run(quiet=True)
     return result.returncode == 0
 
 
@@ -426,6 +426,20 @@ def _sorted_oldest_first(repo_path, candidates, search_ref, head=None):
     return sorted(candidates, key=key)
 
 
+#: The commits of the chain test are thrown away: make them with an identity
+#: of their own and unsigned, so that it works whatever the user's git
+#: configuration (none at all, or signing that would ask for a passphrase).
+_CHAIN_ENV = {
+    "GIT_AUTHOR_NAME": "otools",
+    "GIT_AUTHOR_EMAIL": "otools@localhost",
+    "GIT_COMMITTER_NAME": "otools",
+    "GIT_COMMITTER_EMAIL": "otools@localhost",
+    "GIT_CONFIG_COUNT": "1",
+    "GIT_CONFIG_KEY_0": "commit.gpgsign",
+    "GIT_CONFIG_VALUE_0": "false",
+}
+
+
 def check_chain(repo_path, conflict: AggregationConflict, shell_commands=()):
     """Check that the candidates make the rest of the aggregation apply.
 
@@ -448,7 +462,7 @@ def check_chain(repo_path, conflict: AggregationConflict, shell_commands=()):
         _git(repo_path, "worktree", "add", "--detach", str(worktree), conflict.head)
         try:
             for candidate in conflict.candidates:
-                if not _git_ok(worktree, "cherry-pick", candidate.sha):
+                if not _git_ok(worktree, "cherry-pick", candidate.sha, env=_CHAIN_ENV):
                     return False, candidate.sha
             mbox = Path(tmp) / "series.mbox"
             for position, line in enumerate(remaining):
@@ -457,7 +471,9 @@ def check_chain(repo_path, conflict: AggregationConflict, shell_commands=()):
                     # its run: applying it again needs no network.
                     mbox.write_text(conflict.mbox)
                     line = f"git am -3 {shlex.quote(str(mbox))}"
-                result = Command(["sh", "-c", line], cwd=worktree).run(quiet=True)
+                result = Command(["sh", "-c", line], cwd=worktree, env=_CHAIN_ENV).run(
+                    quiet=True
+                )
                 if result.returncode:
                     return False, line
             return True, None
