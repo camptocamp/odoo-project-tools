@@ -725,10 +725,11 @@ class Repo:
         conflict.candidates = af.find_prerequisites(
             self.abs_path, conflict, search_ref, exclude=af.shas_in(shell_commands)
         )
-        if conflict.candidates and conflict.command.index is not None:
+        lines = self.prerequisite_lines(conflict) if conflict.candidates else []
+        if lines and conflict.command.index is not None:
             ui.echo("Checking that the aggregation applies with them")
             conflict.chain_ok, conflict.chain_failed_at = af.check_chain(
-                self.abs_path, conflict, shell_commands
+                self.abs_path, conflict, shell_commands, lines
             )
         return conflict
 

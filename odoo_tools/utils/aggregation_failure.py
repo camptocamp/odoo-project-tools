@@ -159,8 +159,8 @@ def _git(repo_path, *args, check=True) -> str:
     return run(["git", "-C", str(repo_path), *args], check=check, quiet=True)
 
 
-def _git_ok(repo_path, *args, env=None) -> bool:
-    result = Command(["git", "-C", str(repo_path), *args], env=env).run(quiet=True)
+def _git_ok(repo_path, *args) -> bool:
+    result = Command(["git", "-C", str(repo_path), *args]).run(quiet=True)
     return result.returncode == 0
 
 
@@ -458,16 +458,21 @@ _CHAIN_ENV = {
 }
 
 
-def check_chain(repo_path, conflict: AggregationConflict, shell_commands=()):
-    """Check that the candidates make the rest of the aggregation apply.
+def check_chain(
+    repo_path, conflict: AggregationConflict, shell_commands=(), lines_to_insert=()
+):
+    """Check that inserting the lines makes the rest of the aggregation apply.
 
-    In a temporary worktree on the state the failing command was run on: apply
-    the candidates, then run the failing command and every one after it, as
-    gitaggregate does. The worktree sits in a directory of its own, so a
-    ``../patches`` the commands write lands in there, not in the project.
+    In a temporary worktree on the state the failing command was run on: run
+    ``lines_to_insert`` -- the very lines that would go in the merges file, so
+    that a chain found to apply also applies once inserted (a ``git am`` can
+    fail where a ``git cherry-pick`` would merge) -- then the failing command
+    and every one after it, as gitaggregate does. The worktree sits in a
+    directory of its own, so a ``../patches`` the commands write lands in
+    there, not in the project.
 
-    :returns: ``(ok, failed_at)``, ``failed_at`` being the candidate or the
-        command that did not apply.
+    :returns: ``(ok, failed_at)``, ``failed_at`` being the line that did not
+        apply.
     """
     shell_commands = list(shell_commands)
     command = conflict.command
@@ -479,9 +484,9 @@ def check_chain(repo_path, conflict: AggregationConflict, shell_commands=()):
         worktree = Path(tmp) / "wt"
         _git(repo_path, "worktree", "add", "--detach", str(worktree), conflict.head)
         try:
-            for candidate in conflict.candidates:
-                if not _git_ok(worktree, "cherry-pick", candidate.sha, env=_CHAIN_ENV):
-                    return False, candidate.sha
+            for line in lines_to_insert:
+                if not _run_in(worktree, line):
+                    return False, line
             mbox = Path(tmp) / "series.mbox"
             for position, line in enumerate(remaining):
                 if position == 0 and conflict.mbox and "format-patch" not in line:
@@ -489,15 +494,18 @@ def check_chain(repo_path, conflict: AggregationConflict, shell_commands=()):
                     # its run: applying it again needs no network.
                     mbox.write_text(conflict.mbox)
                     line = f"git am -3 {shlex.quote(str(mbox))}"
-                result = Command(["sh", "-c", line], cwd=worktree, env=_CHAIN_ENV).run(
-                    quiet=True
-                )
-                if result.returncode:
+                if not _run_in(worktree, line):
                     return False, line
             return True, None
         finally:
             _git(repo_path, "worktree", "remove", "--force", str(worktree), check=False)
             _git(repo_path, "worktree", "prune", check=False)
+
+
+def _run_in(worktree, line) -> bool:
+    """Run a merges file command in ``worktree``, as gitaggregate does."""
+    result = Command(["sh", "-c", line], cwd=worktree, env=_CHAIN_ENV).run(quiet=True)
+    return result.returncode == 0
 
 
 def insertion_index(conflict: AggregationConflict, shell_commands) -> int:

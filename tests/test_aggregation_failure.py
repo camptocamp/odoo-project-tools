@@ -259,6 +259,29 @@ def test_chain_still_failing(tmp_path, upstream):
 
 
 @pytest.mark.usefixtures("project")
+def test_chain_runs_the_lines_to_insert(upstream):
+    """The chain test applies the very lines that would be inserted: one
+    that would fail once in the merges file makes it fail too."""
+    upstream.repo.git.checkout("-b", "other-version", upstream.base)
+    upstream.write("mail.py", "def f(value):\n    return value  # other\n")
+    other = upstream.commit("[FIX] mail: the same, on another version")
+    upstream.repo.git.checkout(VERSION)
+    repo = make_repo("edi-framework", upstream, cherry_pick_lines(upstream.b))
+    with pytest.raises(af.AggregationConflict) as raised:
+        repo.run_aggregate()
+    conflict = raised.value
+    lines = repo.prerequisite_lines(conflict)
+    commands = repo._shell_commands()
+    assert af.check_chain(repo.abs_path, conflict, commands, lines) == (True, None)
+    fetch, am = repo._get_pending_commit_lines("up", other)
+    assert af.check_chain(repo.abs_path, conflict, commands, [*lines, fetch, am]) == (
+        False,
+        am,
+    )
+    assert_clean(repo)
+
+
+@pytest.mark.usefixtures("project")
 def test_odoo_format_patch_line(upstream):
     """odoo/src applies commits with ``git am``, writing the patch next to it."""
     repo = pm_utils.Repo("odoo", path_check=False)
