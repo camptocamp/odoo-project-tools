@@ -630,39 +630,9 @@ def test_fetching_the_submodules_themselves_still_overlaps(project):
 
 
 @with_submodules
-def test_the_autoshare_cache_is_prefetched_as_a_command(project, tmp_path):
-    """AutoshareRepository.prefetch() would print and run git on our own file
-    descriptors, which no capture can reach."""
-    autoshare_repo = _make_autoshare_repo(tmp_path / "never-created")
-    with (
-        mock.patch("odoo_tools.utils.git.run") as mock_run,
-        mock.patch(
-            "odoo_tools.utils.git.find_autoshare_repository",
-            return_value=(None, autoshare_repo),
-        ),
-        mock.patch("odoo_tools.utils.git.setup_submodule_remotes"),
-        mock.patch("odoo_tools.utils.git.get_recorded_commit", return_value=None),
-    ):
-        git_utils.submodule_update(SUBMODULE)
-    autoshare_repo.prefetch.assert_not_called()
-    assert (
-        mock.call(
-            [
-                "git",
-                "autoshare-prefetch",
-                "-q",
-                "git@github.com:OCA/account-closing.git",
-            ],
-            check=True,
-        )
-        in mock_run.call_args_list
-    )
-
-
-@with_submodules
-def test_a_cache_that_is_already_there_is_not_prefetched(project, tmp_path):
+def test_a_cache_that_is_already_there_is_left_as_it_is(project, tmp_path):
     cache_dir = tmp_path / "autoshare-cache"
-    cache_dir.mkdir()
+    (cache_dir / "objects").mkdir(parents=True)
     with (
         mock.patch("odoo_tools.utils.git.run") as mock_run,
         mock.patch(
@@ -674,7 +644,7 @@ def test_a_cache_that_is_already_there_is_not_prefetched(project, tmp_path):
     ):
         git_utils.submodule_update(SUBMODULE)
     assert not any(
-        "autoshare-prefetch" in call.args[0] for call in mock_run.call_args_list
+        call.args[0][:2] == ["git", "init"] for call in mock_run.call_args_list
     )
 
 
@@ -771,6 +741,42 @@ def test_a_commit_missing_from_the_cache_is_fetched_into_it(
     assert cache.git.cat_file("-t", sha) == "commit"
     sub = git.Repo(Path(root_path()) / "sub")
     assert sub.head.commit.hexsha == sha
+    assert _own_objects(sub) == 0
+
+
+@pytest.mark.project_setup(git_init=True)
+def test_a_missing_cache_is_created_with_the_commit_and_its_base_branch_alone(
+    project, tmp_path, monkeypatch
+):
+    """Not prefetched: that would fetch every branch of every org, where the
+    recorded commit and its base branch are all the checkout needs."""
+    upstream_dir = tmp_path / "OCA" / "sub.git"
+    sha = _upstream_commit(upstream_dir)
+    upstream = git.Repo(upstream_dir)
+    upstream.git.branch("-m", "16.0")
+    upstream.git.branch("another-branch")
+    cache_dir = tmp_path / "never-created"
+    autoshare_repo = _make_autoshare_repo(cache_dir)
+    # A url standing for the upstream repository: git clones a local path
+    # without rewriting it, which would bypass the cache.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{tmp_path}/.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://example.invalid/")
+    _register_submodule("https://example.invalid/OCA/sub.git", sha)
+    with mock.patch(
+        "odoo_tools.utils.git.find_autoshare_repository",
+        return_value=(None, autoshare_repo),
+    ):
+        git_utils.submodule_update("sub")
+    autoshare_repo.prefetch.assert_not_called()
+    cache = git.Repo(cache_dir)
+    assert cache.bare
+    assert cache.git.for_each_ref("--format=%(refname)").split() == [
+        "refs/git-autoshare/OCA/heads/16.0"
+    ]
+    sub = git.Repo(Path(root_path()) / "sub")
+    assert sub.head.commit.hexsha == sha
+    # all of it borrowed, the base branch reaching it
     assert _own_objects(sub) == 0
 
 
