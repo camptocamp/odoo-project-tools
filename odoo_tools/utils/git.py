@@ -539,16 +539,20 @@ def submodule_init(submodule: SubmoduleInfo) -> None:
         submodule_add(submodule)
 
 
-def prefetch_autoshare(url: str) -> None:
-    """Populate the git-autoshare cache for ``url``, out of process.
+def init_autoshare_cache(cache_dir: str | Path) -> None:
+    """Create an empty git-autoshare cache, as git-autoshare would before its
+    prefetch, if there is none yet.
 
-    ``AutoshareRepository.prefetch()`` would do the same in-process: it prints
-    and runs git on our own file descriptors, so its output goes straight to
-    the terminal, past :func:`~.os_exec.capture_output` and over whatever is
-    drawn there. The console script does the work in a child process, whose
-    output :func:`~.os_exec.run` does capture.
+    The prefetch itself is left out: it fetches every branch of every org the
+    repository is configured for, when only the recorded commit and its base
+    branch are needed, and :func:`fetch_commit_into_cache` fetches those. It
+    also fails on a case-insensitive filesystem for a repository with two
+    branches that differ only by case, and git-autoshare then deletes the
+    cache it created. The next ``git autoshare-prefetch`` fills the cache all
+    the same: it takes one with an ``objects`` directory for an existing one.
     """
-    run(["git", "autoshare-prefetch", "-q", url], check=True)
+    if not Path(cache_dir, "objects").exists():
+        run(["git", "init", "--bare", "-q", str(cache_dir)], check=True)
 
 
 def submodule_add(submodule: SubmoduleInfo) -> None:
@@ -677,7 +681,7 @@ def _submodule_update_by_fetching(
         if autoshare_repo:
             cache_dir = autoshare_repo.repo_dir
             if not Path(cache_dir).exists():
-                prefetch_autoshare(submodule.url)
+                init_autoshare_cache(cache_dir)
         else:
             ui.echo(
                 f"Auto-share conf not found for {submodule.url}. You may want to check your auto-share configuration."
