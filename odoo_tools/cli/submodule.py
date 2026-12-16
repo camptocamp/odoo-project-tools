@@ -28,7 +28,9 @@ def cli():
     pass
 
 
-def _run_submodule_tasks(tasks, jobs=DEFAULT_MAX_WORKERS, title=None):
+def _run_submodule_tasks(
+    tasks, jobs=DEFAULT_MAX_WORKERS, title=None, exit_on_failure=True
+):
     """Run one task per submodule, several submodules at a time.
 
     Submodule work is mostly waiting on the network -- populating the autoshare
@@ -44,19 +46,21 @@ def _run_submodule_tasks(tasks, jobs=DEFAULT_MAX_WORKERS, title=None):
         what is worth reading on the display.
     :param title: what this set of submodules is being put through, for a
         command that does more than one thing to them.
+    :param exit_on_failure: see :func:`~odoo_tools.utils.ui.run_tasks`.
     :raises Exit: if any submodule failed, after reporting them all.
+    :returns: the results of the tasks.
     """
     if not tasks:
-        return
+        return []
     # The caches the tasks read are filled here, on one thread, while the
     # terminal is still ours to print on.
     git.preload_submodule_state()
-    ui.run_tasks(
+    return ui.run_tasks(
         tasks,
         max_workers=jobs,
         console=console,
         title=title,
-        exit_on_failure=True,
+        exit_on_failure=exit_on_failure,
     )
 
 
@@ -237,7 +241,7 @@ def sync_remote(submodule_path=None, repo=None, force_remote=False):
         # we're being polite here, excode 1 doesn't apply to this answer
         ui.ask_or_abort(f"Rebuild consolidation branch for {repo.name}?")
         push = ui.ask_confirmation(f"Push it to `{repo.company_git_remote}'?")
-        repo.rebuild_consolidation_branch(push=push)
+        pm_utils.aggregate_and_push(repo, push=push)
 
     else:
         odoo_version = proj.get_project_manifest_key("odoo_version")
@@ -408,13 +412,17 @@ def upgrade(
     # A consolidation branch that could not be rebuilt leaves the project in a
     # state nobody asked for, so the upgrades wait for a clean answer here
     # rather than piling more movement on top of it.
-    _run_submodule_tasks(
+    results = _run_submodule_tasks(
         {
             submodule.path: partial(_rebuild_task, repos[submodule.path], target_branch)
             for submodule in rebuilding
         },
         jobs=jobs,
         title="Rebuilding consolidation branches",
+        exit_on_failure=False,
+    )
+    pending.exit_on_aggregation_failures(
+        results, push=True, target_branch=target_branch
     )
     # Only the ones being upgraded reach submodule_update, which expects them
     # registered; the ones getting their consolidation branch rebuilt don't.

@@ -89,6 +89,33 @@ Commands:
 
 Run `otools-pending $cmd --help` to know more about the options.
 
+#### When an aggregation fails
+
+A commit or a patch of `shell_command_after` often fails to apply because it
+builds on upstream commits the pinned base doesn't have (a security fix on an
+old PROD base, say). When that happens, the aggregating commands (`aggregate`,
+`add`, `remove`, `clean`, and `otools-submodule upgrade` / `sync-remote`):
+
+- abort the cherry-pick, `git am` or merge left in progress, so the submodule
+  is clean again;
+- report the line of the pending-merges file that failed, the conflicting
+  files and the conflict;
+- look for the missing commits: the ones its message refers to ("follows up
+  on revision ..."), and the upstream commits that added the lines it edits
+  but that the base lacks (`git log -S` on the base's branch);
+- check, in a temporary worktree, that applying them first makes the rest of
+  the aggregation go through.
+
+When it does, you are asked whether to insert them in the pending-merges file,
+just before the failing commit, and to aggregate (and push) again. Without a
+terminal, the lines to insert are printed instead. When no fix is found, the
+report gives the `otools-submodule push` command for a submodule fixed by hand
+(the pending-merges file is left unchanged, so the next aggregation will fail
+again until it is fixed).
+
+A pending-merges file that doesn't parse is reported with the line and column
+where it breaks, before anything is touched.
+
 ### otools-release
 
 Tool for preparing a release.
