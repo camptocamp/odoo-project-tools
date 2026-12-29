@@ -54,7 +54,8 @@ services:
       - "data-db:/var/lib/postgresql/data"
 
   nginx:
-    image: camptocamp/odoo-nginx:1.8.3
+    image: ghcr.io/camptocamp/docker-odoo-nginx:latest
+    platform: linux/amd64
     depends_on:
       - odoo
     ports:
